@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Reed-Kellogg Sentence Diagrammer</title>
+  <style>
+    :root {
+      --ink: #1a1a1a;
+      --line: #2a2a2a;
+      --muted: #6b6b6b;
+      --accent: #2f5d8a;
+      --bg: #fbf9f4;
+      --card: #ffffff;
+      --border: #e3ddd0;
+      --error: #a32424;
+      --ok: #1f7a3d;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      line-height: 1.5;
+    }
+    .wrap { max-width: 900px; margin: 0 auto; padding: 32px 20px 64px; }
+    header h1 {
+      font-family: Georgia, "Times New Roman", serif;
+      font-size: 28px;
+      margin: 0 0 4px;
+    }
+    header p { margin: 0 0 24px; color: var(--muted); }
+    .controls {
+      display: flex;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    #sentence {
+      flex: 1;
+      padding: 12px 14px;
+      font-size: 17px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--card);
+      color: var(--ink);
+    }
+    #sentence:focus { outline: 2px solid var(--accent); border-color: var(--accent); }
+    #diagramButton {
+      padding: 12px 20px;
+      font-size: 16px;
+      font-weight: 600;
+      color: #fff;
+      background: var(--accent);
+      border: none;
+      border-radius: 10px;
+      cursor: pointer;
+    }
+    #diagramButton:hover { filter: brightness(1.07); }
+    .examples { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 24px; }
+    .examples span { color: var(--muted); font-size: 14px; align-self: center; }
+    .examples button {
+      font-size: 14px;
+      padding: 6px 12px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      border-radius: 999px;
+      cursor: pointer;
+      color: var(--ink);
+    }
+    .examples button:hover { border-color: var(--accent); color: var(--accent); }
+    .stage {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 24px;
+      min-height: 180px;
+      overflow-x: auto;
+    }
+    #diagram { display: flex; justify-content: center; }
+    .diagram { max-width: 100%; height: auto; }
+    .rk-edge { stroke: #9aa2ad; stroke-width: 1.5; fill: none; }
+    .rk-edge-label-bg { fill: var(--card); }
+    .rk-edge-label {
+      fill: var(--muted); font-size: 13px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    /* Node boxes, color-coded by part of speech. */
+    .rk-node { fill: var(--card); stroke: var(--border); stroke-width: 1.5; }
+    .rk-node-verb { fill: #dbeafe; stroke: #2563eb; }
+    .rk-node-noun { fill: #fef3c7; stroke: #d97706; }
+    .rk-node-pronoun { fill: #ffedd5; stroke: #ea580c; }
+    .rk-node-adjective { fill: #dcfce7; stroke: #16a34a; }
+    .rk-node-adverb { fill: #cffafe; stroke: #0891b2; }
+    .rk-node-determiner { fill: #e2e8f0; stroke: #64748b; }
+    .rk-node-preposition { fill: #ede9fe; stroke: #7c3aed; }
+    .rk-node-conjunction { fill: #fce7f3; stroke: #db2777; }
+    .rk-node-text {
+      fill: var(--ink); font-size: 20px;
+      font-family: Georgia, "Times New Roman", serif;
+    }
+    .rk-node-text-verb { font-weight: 600; }
+    .legend { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 16px; }
+    .legend span {
+      display: inline-flex; align-items: center; gap: 6px;
+      font-size: 13px; color: var(--muted);
+    }
+    .legend i {
+      width: 14px; height: 14px; border-radius: 4px; border: 1.5px solid;
+      display: inline-block;
+    }
+    .lg-verb { background: #dbeafe; border-color: #2563eb; }
+    .lg-noun { background: #fef3c7; border-color: #d97706; }
+    .lg-pronoun { background: #ffedd5; border-color: #ea580c; }
+    .lg-adjective { background: #dcfce7; border-color: #16a34a; }
+    .lg-adverb { background: #cffafe; border-color: #0891b2; }
+    .lg-determiner { background: #e2e8f0; border-color: #64748b; }
+    .lg-preposition { background: #ede9fe; border-color: #7c3aed; }
+    .lg-conjunction { background: #fce7f3; border-color: #db2777; }
+    .notes { margin-top: 16px; color: var(--muted); font-size: 15px; min-height: 20px; }
+    .notes.error { color: var(--error); font-weight: 600; }
+    .tests p { margin: 4px 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 14px; }
+    .tests .ok { color: var(--ok); }
+    .tests .bad { color: var(--error); }
+    footer { margin-top: 28px; color: var(--muted); font-size: 13px; }
+    footer code { background: #efeae0; padding: 1px 5px; border-radius: 5px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>Sentence Grammar Diagrammer</h1>
+      <p>Type an English sentence and see its grammar as a color-coded tree.</p>
+    </header>
+
+    <div class="controls">
+      <input id="sentence" type="text" autocomplete="off" spellcheck="false"
+             placeholder="e.g. The quick brown fox jumps over the lazy dog." />
+      <button id="diagramButton">Diagram</button>
+    </div>
+
+    <div class="examples">
+      <span>Try:</span>
+      <button data-example="The dog chased the cat.">The dog chased the cat.</button>
+      <button data-example="She gave him a book.">She gave him a book.</button>
+      <button data-example="I want to read a book.">I want to read a book.</button>
+      <button data-example="He enjoys reading books.">He enjoys reading books.</button>
+      <button data-example="The running dog barked loudly.">The running dog barked loudly.</button>
+      <button data-example="I left because it rained.">I left because it rained.</button>
+      <button data-example="The man who left is here.">The man who left is here.</button>
+      <button data-example="I know that she left.">I know that she left.</button>
+      <button data-example="Why did the committee reject the proposal despite the strong evidence?">Why did the committee reject the proposal despite the strong evidence? (Claude)</button>
+    </div>
+
+    <div class="stage">
+      <div id="diagram"></div>
+    </div>
+    <div class="legend" aria-label="Part-of-speech color key">
+      <span><i class="lg-verb"></i>verb</span>
+      <span><i class="lg-noun"></i>noun</span>
+      <span><i class="lg-pronoun"></i>pronoun</span>
+      <span><i class="lg-adjective"></i>adjective</span>
+      <span><i class="lg-adverb"></i>adverb</span>
+      <span><i class="lg-determiner"></i>determiner</span>
+      <span><i class="lg-preposition"></i>preposition</span>
+      <span><i class="lg-conjunction"></i>conjunction</span>
+    </div>
+    <p id="notes" class="notes"></p>
+
+    <footer>
+      The words are laid out as a grammar tree (verb at the root; subject,
+      objects, modifiers, phrases, and clauses as branches) with each word
+      colored by its part of speech. Two parsers: a fast offline heuristic, and
+      Claude via the <code>reed-kellogg-parse</code> Claude Code skill — those
+      parses render exactly and are marked &ldquo;Accurate parse by Claude&rdquo;.
+      Open <code>index.html?test</code> to run the tests.
+    </footer>
+  </div>
+
+  <script src="compromise.min.js"></script>
+  <script src="dagre.min.js"></script>
+  <!-- Claude-authored parses: one self-registering file per sentence in parses/,
+       loaded via parses/_list.js (the skill maintains that list). No build step. -->
+  <script src="parses/_list.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
