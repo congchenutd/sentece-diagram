@@ -7,12 +7,19 @@ description: Use when the user asks to accurately parse or diagram a specific se
 
 ## Overview
 
-The web app in this repo has two parsers: a fast but limited offline
-heuristic, and Claude (you). This skill is the Claude path — you parse a sentence
-into the app's grammar model (the "Clause IR") by hand and drop it into
-`parses/` as one small self-registering `.js` file per sentence. The
-app loads those files directly (no build step) and renders your parse exactly,
-labeled "Accurate parse by Claude".
+**This is now the fallback path.** The running app (`node server.js`)
+has an **Accurate parse** button that calls an LLM live via Floodgate
+(`llm/`) and writes the same `parses/<slug>.js` format this skill
+produces by hand — use that first. Fall back to this skill only when Floodgate
+or AppleConnect access isn't available (e.g. no GenAI onboarding, no network),
+or the user explicitly asks Claude Code to parse a sentence.
+
+The web app in this repo has three parse sources: a fast but limited
+offline heuristic, the live LLM path above, and Claude (you) via this skill —
+you parse a sentence into the app's grammar model (the "Clause IR") by hand
+and drop it into `parses/` as one small self-registering `.js`
+file per sentence. The app loads those files directly (no build step) and
+renders your parse exactly, labeled "Accurate parse by Claude".
 
 Use this for anything the heuristic gets wrong: questions, passives, "despite"
 and other prepositions it doesn't know, and multi-clause or verbal-heavy
@@ -141,28 +148,46 @@ See the existing files in `parses/` for more worked entries.
 ## Verification
 
 After writing `parses/<slug>.js` and adding its `<script>` tag, confirm every
-parse renders (finite canvas, no overlapping nodes). This loads the parse files
-the same way the browser does, then lays each out:
+parse renders cleanly in **both** diagram styles (finite canvas, no overlaps).
+This loads the parse files the same way the browser does, then lays each out
+as the Reed-Kellogg diagram (default) and the tree:
 
 ```bash
 node -e '
 const fs=require("fs");
 for (const f of fs.readdirSync("parses").filter(f=>f.endsWith(".js")&&!f.startsWith("_"))) require("./parses/"+f);
 const rk=require("./app.js");
-const overlap=(a,b)=>Math.abs(a.x-b.x)*2<(a.width+b.width)&&Math.abs(a.y-b.y)*2<(a.height+b.height);
+const nodeOverlap=(a,b)=>Math.abs(a.x-b.x)*2<(a.width+b.width)&&Math.abs(a.y-b.y)*2<(a.height+b.height);
+function textBBox(p){
+  const w=String(p.text).length*p.size*0.55, asc=p.size*0.75, desc=p.size*0.2;
+  const x0=p.anchor==="start"?0:p.anchor==="end"?-w:-w/2, x1=x0+w, y0=-asc, y1=desc;
+  const r=(p.angle||0)*Math.PI/180, c=Math.cos(r), s=Math.sin(r);
+  const pts=[[x0,y0],[x1,y0],[x0,y1],[x1,y1]].map(([cx,cy])=>[p.x+cx*c-cy*s,p.y+cx*s+cy*c]);
+  const xs=pts.map(q=>q[0]), ys=pts.map(q=>q[1]);
+  return {minX:Math.min(...xs),maxX:Math.max(...xs),minY:Math.min(...ys),maxY:Math.max(...ys)};
+}
+function textOverlap(a,b){const pad=1;return a.minX+pad<b.maxX-pad&&a.maxX-pad>b.minX+pad&&a.minY+pad<b.maxY-pad&&a.maxY-pad>b.minY+pad;}
 for (const e of globalThis.RK_DIAGRAMS){
-  const r=rk.diagram(e.sentence), n=r.laidOut.nodes;
-  let ov=0; for(let i=0;i<n.length;i++)for(let j=i+1;j<n.length;j++)if(overlap(n[i],n[j]))ov++;
-  const ok = r.source==="claude" && r.laidOut.viewBox.w>0 && ov===0;
-  console.log(ok?"OK  ":"BAD ", "overlaps="+ov, e.sentence);
+  const rkr=rk.diagram(e.sentence, "rk");
+  const bbs=rkr.laidOut.prims.filter(p=>p.kind==="text").map(textBBox);
+  let ovRk=0; for(let i=0;i<bbs.length;i++)for(let j=i+1;j<bbs.length;j++)if(textOverlap(bbs[i],bbs[j]))ovRk++;
+  const okRk = rkr.source==="claude" && rkr.laidOut.viewBox.w>0 && ovRk===0;
+
+  const tr=rk.diagram(e.sentence, "tree");
+  const n=tr.laidOut.nodes;
+  let ovTree=0; for(let i=0;i<n.length;i++)for(let j=i+1;j<n.length;j++)if(nodeOverlap(n[i],n[j]))ovTree++;
+  const okTree = tr.source==="claude" && tr.laidOut.viewBox.w>0 && ovTree===0;
+
+  console.log(okRk&&okTree?"OK  ":"BAD ", "rk-overlaps="+ovRk, "tree-overlaps="+ovTree, e.sentence);
 }'
 ```
 
 Every entry must print `OK`. `source !== "claude"` means the sentence text in the
-file doesn't match (or its slug is missing from `parses/_list.js`); `overlaps` > 0
-or a non-finite canvas means the clause shape is malformed. Then tell the user to
-reload `index.html`. (The verify loop skips `_`-prefixed files like
-`_list.js`, which use `document.write` and only run in a browser.)
+file doesn't match (or its slug is missing from `parses/_list.js`); any overlap
+count > 0 or a non-finite canvas means the clause shape is malformed. Then tell
+the user to reload `index.html`. (The verify loop skips
+`_`-prefixed files like `_list.js`, which use `document.write` and only run in
+a browser.)
 
 ## Common mistakes
 

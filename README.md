@@ -1,15 +1,22 @@
 # Sentence Grammar Diagrammer
 
-A tiny web tool that parses an English sentence and draws its grammar as a
-**color-coded tree** — the verb at the root, with subject, objects, modifiers,
-prepositional phrases, and subordinate clauses as branches, each word colored by
-its part of speech.
+A small Node app that parses an English sentence and draws its grammar two
+ways — a classic **Reed-Kellogg diagram** (baseline, dividers, slanted
+modifiers and phrases) or a **color-coded tree** (verb at the root, with
+subject, objects, modifiers, prepositional phrases, and subordinate clauses as
+branches) — each word colored by its part of speech. A toggle above the
+diagram switches between the two; Reed-Kellogg is the default.
 
 ## How to use it
 
-Open **`index.html`** in any modern browser. No server, no build step, no
-network. Type a sentence and press **Diagram** (or Enter), or click an example
-chip. Open **`index.html?test`** to run the built-in tests in the page.
+```
+node server.js
+```
+
+Then open **http://localhost:5173** (or `$PORT` if set). Type a sentence,
+choose **Heuristic** or **AI** with the radio buttons, and press **Process**
+(or Enter). Use the **Reed-Kellogg / Tree** toggle to switch diagram styles.
+Open **`http://localhost:5173/?test`** to run the built-in tests in the page.
 
 ## Two parsers
 
@@ -17,46 +24,72 @@ chip. Open **`index.html?test`** to run the built-in tests in the page.
    [compromise](https://github.com/spencermountain/compromise). Good on everyday
    declarative sentences; struggles with questions, unusual prepositions, and
    deeply nested clauses.
-2. **Claude (accurate)** — sentences parsed ahead of time by Claude via the
-   `reed-kellogg-parse` Claude Code skill. These render exactly and are labeled
-   "✓ Accurate parse by Claude". No API key or network at runtime.
+2. **AI** — sends the current sentence to Gemini through **Floodgate**
+   (Apple's internal LLM gateway); the server caches the result to
+   `parses/<slug>.js` and the diagram re-renders exactly, labeled "✓ Accurate
+   parse". Requires AppleConnect + completed GenAI onboarding (see
+   `llm/provider.js`) — no API key.
 
-When you diagram a sentence, the app uses a Claude parse if one exists (matched
-on normalized text), otherwise the heuristic.
+When you process a sentence, the app uses a cached accurate parse if one
+exists (matched on normalized text) regardless of which radio is selected,
+otherwise it runs whichever parser you chose.
 
 ### Adding an accurate parse
 
-There's no API key here, so the LLM parsing happens through Claude Code, not the
-browser. In Claude Code, invoke the **`reed-kellogg-parse`** skill (or ask:
-*"parse this sentence for the reed-kellogg app: …"*). It writes one
-self-registering file to `parses/<slug>.js` and adds its slug to the list in
-`parses/_list.js`. Reload the page — no build step, and `index.html` is untouched.
+Select **AI** and press **Process**. The server:
+1. Fetches a short-lived Floodgate OIDC token via the AppleConnect CLI.
+2. Calls Gemini 2.5 Flash in JSON mode with a prompt describing the exact
+   Clause IR shape and a worked example (see `llm/clauseSchema.js`) — not a
+   `responseSchema`, which Floodgate rejects for a model this rich (see the
+   note in that file).
+3. Normalizes and validates the result (`llm/normalize.js`), then renders it
+   through both diagram styles as a sanity check before trusting it.
+4. Writes `parses/<slug>.js` and adds the slug to `parses/_list.js` — the same
+   format previously produced by hand — then the page loads the new file and
+   re-renders, no reload needed.
+
+**Fallback:** if Floodgate/AppleConnect access isn't available, the
+`reed-kellogg-parse` Claude Code skill (`.claude/skills/reed-kellogg-parse/`)
+still works as a manual path — ask Claude Code to parse a sentence and it
+writes the same `parses/<slug>.js` format by hand.
 
 ## How it works
 
 ```
-sentence ──▶ parser ──▶ Clause IR ──▶ grammar graph ──▶ dagre layout ──▶ SVG
-             (heuristic                (verb-rooted,     (deterministic    (colored
-              or Claude)                labeled edges)    positions)        boxes)
+sentence ──▶ parser ──▶ Clause IR ──▶ layout (rkLayout / graphLayout) ──▶ SVG
+             (heuristic                (Reed-Kellogg geometry, or a dagre     (renderRK
+              or LLM)                    grammar tree)                        or render)
 ```
 
 - **Heuristic parser** (`app.js`): compromise tags parts of speech; our own code
   corrects its weak spots (prepositions, `-s` verbs mis-tagged as nouns) and
   builds the **Clause IR** — a small grammar model.
-- **Claude parser**: the `reed-kellogg-parse` skill produces the same Clause IR
-  directly (one file per sentence in `parses/`), so it handles questions,
-  passives, and constructs the heuristic can't.
-- **Layout**: the IR becomes a labeled graph (words as nodes, roles like
-  `subj`/`obj` as edges) and **[dagre](https://github.com/dagrejs/dagre)** — a
-  mature graph-layout engine — computes positions. Because dagre guarantees rank
-  separation, nodes don't overlap. This runs in Node too, so layouts are verified
+- **LLM parser** (`llm/`): `server.js`'s `/api/parse` endpoint calls a
+  provider-agnostic LLM interface (`llm/provider.js`) — currently Gemini via
+  Floodgate (`llm/gemini.js`) — prompted (`llm/clauseSchema.js`) to emit the
+  same Clause IR the heuristic produces, so it handles questions, passives,
+  and constructs the heuristic can't. Swapping to another provider (Claude,
+  ChatGPT) means adding a new `llm/<provider>.js` with the same
+  `parseSentence(sentence)` shape.
+- **Reed-Kellogg layout** (`rkLayout`): a hand-rolled, bottom-up layout engine.
+  Every grammatical unit measures its own width from its dependents before
+  anything is drawn, so a parent can center its children without collisions —
+  then draws the classic baseline, dividers, slanted modifiers, and
+  prepositional-phrase stems.
+- **Tree layout** (`graphLayout`): the IR becomes a labeled graph (words as
+  nodes, roles like `subj`/`obj` as edges) and
+  **[dagre](https://github.com/dagrejs/dagre)** — a mature graph-layout engine
+  — computes positions. This runs in Node too, so both layouts are verified
   outside the browser.
-- **Render**: nodes are drawn as rounded SVG boxes colored by part of speech
-  (verb, noun, pronoun, adjective, adverb, determiner, preposition, conjunction),
-  with a legend under the diagram.
+- **Render**: `renderRK` draws the Reed-Kellogg primitives (lines, rotated
+  labels) as SVG; `render` draws the tree's rounded node boxes. Both color
+  words/nodes by part of speech (verb, noun, pronoun, adjective, adverb,
+  determiner, preposition, conjunction), with a shared legend under the
+  diagram.
 
 The Clause IR contract is documented in
-`.claude/skills/reed-kellogg-parse/SKILL.md` and shared by both parsers.
+`.claude/skills/reed-kellogg-parse/SKILL.md` and `llm/clauseSchema.js`, shared
+by every parser and both layouts.
 
 ## Tests
 
@@ -64,25 +97,33 @@ The Clause IR contract is documented in
 # heuristic analyzer tests
 node -e 'require("./app.js").runTests().forEach(t=>console.log(t.pass?"PASS":"FAIL",t.name))'
 
-# verify every Claude parse renders cleanly (loads parses/ as the browser does)
+# verify every cached accurate parse renders cleanly in both styles
 node -e 'const fs=require("fs");
 for(const f of fs.readdirSync("parses").filter(f=>f.endsWith(".js")&&!f.startsWith("_")))require("./parses/"+f);
 const rk=require("./app.js");
-for(const e of globalThis.RK_DIAGRAMS)console.log(rk.diagram(e.sentence).source, e.sentence)'
+for(const e of globalThis.RK_DIAGRAMS){
+  console.log(rk.diagram(e.sentence, "rk").source, "rk", e.sentence);
+  console.log(rk.diagram(e.sentence, "tree").source, "tree", e.sentence);
+}'
 ```
 
 ## Files
 
 | File | Role |
 |---|---|
-| `index.html` | The page you open — HTML/CSS + `<script>` tags for the assets below. |
-| `app.js` | Parser, Clause IR, graph builder, dagre layout, SVG renderer, tests. |
-| `compromise.min.js` | Vendored NLP library (offline). |
-| `dagre.min.js` | Vendored graph-layout engine (offline, pure JS). |
-| `parses/<slug>.js` | Claude-authored parses — one self-registering file per sentence. |
-| `parses/_list.js` | The list of parse files to load (the skill maintains it); loaded by `index.html`. |
+| `server.js` | Node HTTP server: serves the static UI and `POST /api/parse`. |
+| `index.html` | The page served at `/` — HTML/CSS + `<script>` tags for the assets below. |
+| `app.js` | Parser, Clause IR, both layout engines (`rkLayout`, `graphLayout`), both renderers, tests. Runs in the browser and in Node (required by `server.js`). |
+| `llm/provider.js` | Floodgate OIDC auth + the provider-agnostic `getProvider()` seam. |
+| `llm/gemini.js` | Gemini implementation, called through Floodgate. |
+| `llm/clauseSchema.js` | Clause IR contract as prompt text, plus a worked example. |
+| `llm/normalize.js` | Validates/repairs LLM output into the exact shape `app.js` expects. |
+| `compromise.min.js` | Vendored NLP library (offline), used by the heuristic parser. |
+| `dagre.min.js` | Vendored graph-layout engine (offline, pure JS), used by the tree view. |
+| `parses/<slug>.js` | Cached accurate parses (LLM- or hand-authored) — one self-registering file per sentence. |
+| `parses/_list.js` | The list of parse files to load; kept in sync by `server.js` (or the `reed-kellogg-parse` skill as a fallback). |
 
-No build step: `index.html` loads `parses/_list.js`, which loads each parse file.
-To add an accurate parse, use the `reed-kellogg-parse` skill (it writes a
-`parses/` file and adds its slug to `parses/_list.js`); `index.html` never
-changes. The skill lives at `.claude/skills/reed-kellogg-parse/`.
+No build step: the server serves files as-is. Selecting **AI** and pressing
+**Process** writes a `parses/` file and updates `parses/_list.js`;
+`index.html` never changes. The fallback skill lives at
+`.claude/skills/reed-kellogg-parse/`.

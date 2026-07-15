@@ -18,7 +18,6 @@
 
   const WORD_PAD_X = 16; // horizontal padding on each side of a baseline word
   const WORD_LIFT = 9; // gap between a word's baseline and the diagram line
-  const BASELINE_Y = 140; // starting y of the main baseline (room above for forks)
   const LEFT_MARGIN = 30; // x where the baseline starts
   const CANVAS_PAD = 26; // padding added around the content bounds
 
@@ -29,15 +28,6 @@
 
   const MOD_ANGLE_DEG = 60; // slant of a modifier line, measured below horizontal
   const MOD_LEN = 52; // length of a modifier slant line
-  const MOD_GAP = 14; // horizontal gap between neighbouring modifier anchors
-  const MOD_MIN_SLOT = 26; // minimum horizontal room reserved per modifier
-  const COL_GAP = 10; // gap between a head's dependent columns (mods / preps)
-
-  const PREP_DX = 30; // horizontal run of a prepositional-phrase slant
-  const PREP_DY = 46; // vertical drop of a prepositional-phrase slant
-  const PREP_TAIL = 16; // flat lead-in on a prep phrase's horizontal line
-  const PREP_STACK = 34; // extra drop per stacked prep/verbal on the same head
-  const BRANCH_FAN = 26; // horizontal offset per stacked prep/verbal branch
 
   const BRANCH_OFFSET = 40; // vertical distance of each compound branch from apex line
   const APEX_RUN = 26; // horizontal run of the diagonal that meets the apex
@@ -614,10 +604,27 @@
   }
 
   // ===========================================================================
-  // Stage 3 — Layout: turn the IR into positioned primitives (pure geometry).
-  // Primitives: { kind:"line", x1,y1,x2,y2, dashed } and
-  //             { kind:"text", x,y, text, size, anchor, angle }.
+  // Stage 3 — Reed-Kellogg layout: turn the IR into positioned primitives (pure
+  // geometry) drawn in the classic style — a horizontal baseline, dividers that
+  // cross/sit-on/lean-off it, slanted modifiers, and prepositional phrases
+  // hanging on stems. Primitives: { kind:"line", x1,y1,x2,y2, dashed } and
+  // { kind:"text", x,y, text, size, anchor, angle, pos } (`pos` drives color).
+  //
+  // Every grammatical unit (a noun phrase, a verb, a verbal, a compound) is
+  // built bottom-up into a `{ width, draw(cv, centerX, baseY) }` block: its
+  // width is computed from its own dependents before anything is drawn, so a
+  // parent can center its children without them ever overlapping — this
+  // measure-then-place approach is the fix for the earlier hand-rolled version,
+  // where dependents were placed at fixed offsets and could collide or spread
+  // out unnecessarily.
   // ===========================================================================
+
+  const BASE_Y = 0; // local baseline y; the canvas bounds grow to fit whatever is drawn
+  const DEP_GAP = 16; // horizontal gap between sibling dependents in a row
+  const PHRASE_DX = 26; // horizontal run of a prepositional/indirect-object stem
+  const PHRASE_DY = 38; // vertical drop of that stem
+  const PHRASE_TAIL = 14; // flat lead-in before the object's own slot
+  const PHRASE_MARGIN = 10; // breathing room after a phrase leg's content
 
   /// Builds a text measurer. In the browser it uses a canvas; in Node it falls
   /// back to a per-character estimate (enough for the structural tests).
@@ -632,7 +639,9 @@
     return (text, size) => String(text).length * (size || FONT_SIZE) * 0.5;
   }
 
-  /// Accumulates primitives and tracks the drawn bounds for canvas sizing.
+  /// Accumulates primitives and tracks the drawn bounds for canvas sizing. Bound
+  /// growth for text accounts for rotation, so slanted modifier/preposition
+  /// labels never get clipped or silently overlap a neighbor.
   function makeCanvas() {
     const prims = [];
     const b = { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity };
@@ -650,411 +659,460 @@
         grow(x1, y1);
         grow(x2, y2);
       },
-      text(x, y, text, size, anchor, angle) {
-        prims.push({ kind: "text", x, y, text, size: size || FONT_SIZE, anchor: anchor || "middle", angle: angle || 0 });
-        const w = String(text).length * (size || FONT_SIZE) * 0.5;
-        grow(x - w / 2, y - (size || FONT_SIZE));
-        grow(x + w / 2, y);
+      text(x, y, text, size, anchor, angle, pos) {
+        size = size || FONT_SIZE;
+        angle = angle || 0;
+        anchor = anchor || "middle";
+        prims.push({ kind: "text", x, y, text, size, anchor, angle, pos: pos || null });
+        const w = String(text).length * size * 0.58;
+        const h = size;
+        const x0 = anchor === "start" ? 0 : anchor === "end" ? -w : -w / 2;
+        const x1b = x0 + w;
+        const y0 = -h;
+        const y1b = 0.25 * h;
+        const rad = angle * RAD;
+        const cos = Math.cos(rad);
+        const sin = Math.sin(rad);
+        for (const cx of [x0, x1b]) {
+          for (const cy of [y0, y1b]) grow(x + cx * cos - cy * sin, y + cx * sin + cy * cos);
+        }
       },
     };
   }
 
-  /// Horizontal room a single slanted modifier needs below its head: the larger
-  /// of the slant line's run and the (rotated) word's horizontal extent.
-  function modColWidth(measure, word) {
-    const foot = Math.max(
-      MOD_LEN * MOD_COS, 8 * MOD_COS + measure(word, MOD_FONT_SIZE) * MOD_COS);
-    return Math.max(MOD_MIN_SLOT, foot + MOD_GAP);
-  }
-
-  /// Width the modifier fan needs below a head (modifiers sit side by side as
-  /// short slanted ticks). Prepositional phrases and verbals do NOT widen the
-  /// slot — they branch off and stack downward (see `drawDependents`).
-  function belowWidth(measure, modifiers) {
-    if (!modifiers || !modifiers.length) return 0;
-    let total = 0;
-    for (const w of modifiers) total += modColWidth(measure, w);
-    return total + COL_GAP * (modifiers.length - 1);
-  }
-
-  /// Width a noun/verb slot needs: the wider of its head word and its modifiers.
-  function nounCellWidth(measure, np) {
-    const headW = measure(np.head, FONT_SIZE) + 2 * WORD_PAD_X;
-    return Math.max(headW, belowWidth(measure, np.modifiers));
-  }
-
-  /// Draws one slanted modifier line and its word, centring the slant inside the
-  /// band [x, x+width] under the head.
-  function drawModifier(cv, measure, word, x, width, baseY) {
+  /// A dependent leg that hangs as a short slanted tick directly under its head
+  /// (an article, adjective, or adverb). Symmetric: its anchor is centered in
+  /// its own slot.
+  function buildModifierLeg(measure, word, pos) {
     const run = MOD_LEN * MOD_COS;
-    const anchorX = x + (width - run) / 2;
-    const ex = anchorX + run;
-    const ey = baseY + MOD_LEN * MOD_SIN;
-    cv.line(anchorX, baseY, ex, ey);
-    // The word rests on top of the line: put its baseline on the line (a few px
-    // along it) and nudge it just off the line on the upper side so the line
-    // does not strike through the glyphs.
-    const along = 5;
-    const lift = 3;
-    const tx = anchorX + along * MOD_COS + lift * MOD_SIN;
-    const ty = baseY + along * MOD_SIN - lift * MOD_COS;
-    cv.prims.push({
-      kind: "text", x: tx, y: ty, text: word, size: MOD_FONT_SIZE,
-      anchor: "start", angle: MOD_ANGLE_DEG,
-    });
-    cv.bounds.maxY = Math.max(cv.bounds.maxY, ey + MOD_FONT_SIZE);
-    cv.bounds.maxX = Math.max(cv.bounds.maxX, ex + measure(word, MOD_FONT_SIZE) * MOD_COS);
+    const labelFoot = measure(word, MOD_FONT_SIZE) * MOD_COS;
+    const width = Math.max(run, labelFoot) + DEP_GAP;
+    return {
+      width,
+      draw(cv, x, baseY) {
+        const anchorX = x + (width - DEP_GAP - run) / 2;
+        const ex = anchorX + run;
+        const ey = baseY + MOD_LEN * MOD_SIN;
+        cv.line(anchorX, baseY, ex, ey);
+        // The word rests on top of the line: baseline on the line, nudged to the
+        // upper side so the line does not strike through the glyphs.
+        const along = 5;
+        const lift = 3;
+        cv.text(
+          anchorX + along * MOD_COS + lift * MOD_SIN, baseY + along * MOD_SIN - lift * MOD_COS,
+          word, MOD_FONT_SIZE, "start", MOD_ANGLE_DEG, pos);
+      },
+    };
   }
 
-  /// Draws a prepositional phrase branching from (x, baseY): a slanted line for
-  /// the preposition, then a horizontal line carrying the object and the object's
-  /// own dependents. `drop` is the vertical depth (larger for stacked phrases).
-  function drawPrepAt(cv, measure, prep, x, baseY, drop) {
-    drop = drop || PREP_DY;
-    const jointX = x + PREP_DX;
-    const jointY = baseY + drop;
-    cv.line(x, baseY, jointX, jointY);
-    // Preposition rests on top of its slant line (baseline on the line, nudged
-    // to the upper side so the line does not cut through the word).
-    const pa = Math.atan2(drop, PREP_DX);
-    const pAlong = 6;
-    const pLift = 3;
-    cv.prims.push({
-      kind: "text",
-      x: x + pAlong * Math.cos(pa) + pLift * Math.sin(pa),
-      y: baseY + pAlong * Math.sin(pa) - pLift * Math.cos(pa),
-      text: prep.preposition, size: MOD_FONT_SIZE, anchor: "start",
-      angle: pa / RAD,
-    });
-    const cellW = nounCellWidth(measure, prep.object);
-    const lineEnd = jointX + PREP_TAIL + cellW;
-    cv.line(jointX, jointY, lineEnd, jointY);
-    const objCenter = jointX + PREP_TAIL + cellW / 2;
-    cv.text(objCenter, jointY - WORD_LIFT, prep.object.head, FONT_SIZE);
-    drawDependents(cv, measure, prep.object.modifiers, prep.object.preps, [], objCenter, jointY);
+  /// A row of sibling dependent legs (modifiers and/or phrases), laid out left
+  /// to right and centered under the head they belong to. Each leg already
+  /// knows its own width (including whatever it recursively contains), so
+  /// siblings never overlap.
+  function buildDependentsRow(legs) {
+    if (!legs.length) return { width: 0, draw() {} };
+    const width = legs.reduce((a, l) => a + l.width, 0) + DEP_GAP * (legs.length - 1);
+    return {
+      width,
+      draw(cv, centerX, baseY) {
+        let x = centerX - width / 2;
+        for (const leg of legs) {
+          leg.draw(cv, x, baseY);
+          x += leg.width + DEP_GAP;
+        }
+      },
+    };
   }
 
-  /// Draws a head's dependents. Modifiers fan as short slanted ticks directly
-  /// under the head; prepositional phrases and adverbial verbals branch from the
-  /// head and stack downward (each deeper and slightly right of the last), the
-  /// way Reed-Kellogg layers phrases vertically instead of spreading them wide.
-  function drawDependents(cv, measure, modifiers, preps, verbals, centerX, baseY) {
-    const mods = modifiers || [];
-    let modTotal = 0;
-    if (mods.length) {
-      const ws = mods.map((w) => modColWidth(measure, w));
-      modTotal = ws.reduce((a, b) => a + b, 0) + COL_GAP * (mods.length - 1);
-      let x = centerX - modTotal / 2;
-      mods.forEach((w, i) => {
-        drawModifier(cv, measure, w, x, ws[i], baseY);
-        x += ws[i] + COL_GAP;
-      });
-    }
+  /// A stem leg: a slanted line down from (x, baseY), then a horizontal line
+  /// carrying an object noun phrase (recursively laid out). Used for both
+  /// prepositional phrases (with a preposition label) and indirect objects
+  /// (without one). Asymmetric — it grows rightward from its own left edge.
+  function buildStemLeg(measure, object, subs, prepositionLabel) {
+    const objUnit = buildNoun(measure, object, subs);
+    const width = PHRASE_DX + PHRASE_TAIL + objUnit.width + PHRASE_MARGIN;
+    return {
+      width,
+      draw(cv, x, baseY) {
+        const jointX = x + PHRASE_DX;
+        const jointY = baseY + PHRASE_DY;
+        cv.line(x, baseY, jointX, jointY);
+        if (prepositionLabel) {
+          const angleDeg = Math.atan2(PHRASE_DY, PHRASE_DX) / RAD;
+          const rad = angleDeg * RAD;
+          const along = 6;
+          const lift = 3;
+          cv.text(
+            x + along * Math.cos(rad) + lift * Math.sin(rad),
+            baseY + along * Math.sin(rad) - lift * Math.cos(rad),
+            prepositionLabel, MOD_FONT_SIZE, "start", angleDeg, "preposition");
+        }
+        const lineEnd = jointX + PHRASE_TAIL + objUnit.width;
+        cv.line(jointX, jointY, lineEnd, jointY);
+        objUnit.draw(cv, jointX + PHRASE_TAIL + objUnit.width / 2, jointY);
+      },
+    };
+  }
 
+  function buildPrepLeg(measure, prep, subs) {
+    return buildStemLeg(measure, prep.object, subs, prep.preposition);
+  }
+
+  /// A verbal drawn on its own horizontal line: its label (with a gerund notch
+  /// if applicable), its own adverbs/preps below, and — past a small divider —
+  /// its object. Shared by adverbial-verbal legs and verbal-as-noun pedestals.
+  function buildVerbalUnit(measure, v, subs) {
+    const label = (v.marker ? v.marker + " " : "") + v.head;
+    const headW = measure(label, FONT_SIZE) + 2 * WORD_PAD_X;
     const legs = [];
-    for (const p of preps || []) legs.push({ kind: "prep", p });
-    for (const v of verbals || []) legs.push({ kind: "verbal", v });
-    // Branch phrases to the right of the modifier fan so their slanted labels
-    // don't collide with the adverbs/adjectives sitting under the head.
-    const legX0 = centerX + (modTotal ? modTotal / 2 + BRANCH_FAN / 2 : 0);
-    legs.forEach((leg, i) => {
-      const branchX = legX0 + i * BRANCH_FAN;
-      if (leg.kind === "prep") {
-        drawPrepAt(cv, measure, leg.p, branchX, baseY, PREP_DY + i * PREP_STACK);
-      } else {
-        const legY = baseY + STAND_H + i * PREP_STACK;
-        cv.line(branchX, baseY, branchX, legY);
-        drawVerbal(cv, measure, leg.v, branchX - verbalContentWidth(measure, leg.v) / 2, legY);
-      }
-    });
+    for (const a of v.adverbs || []) legs.push(buildModifierLeg(measure, a, "adverb"));
+    for (const p of v.preps || []) legs.push(buildPrepLeg(measure, p, subs));
+    const deps = buildDependentsRow(legs);
+    const selfW = Math.max(headW, deps.width);
+    const objUnit = v.object ? buildNoun(measure, v.object, subs) : null;
+    const width = selfW + (objUnit ? 2 * DIVIDER_GAP + objUnit.width : 0);
+    return {
+      width,
+      selfW,
+      draw(cv, leftX, lineY) {
+        const labelCenter = leftX + selfW / 2;
+        if (v.verbalKind === "gerund") {
+          cv.line(leftX, lineY, leftX + STEP, lineY - STEP);
+          cv.line(leftX + STEP, lineY - STEP, leftX + 2 * STEP, lineY - STEP);
+          cv.line(leftX + 2 * STEP, lineY - STEP, leftX + 2 * STEP, lineY);
+        }
+        cv.line(leftX, lineY, leftX + selfW, lineY);
+        cv.text(labelCenter, lineY - WORD_LIFT, label, FONT_SIZE, "middle", 0, "verb");
+        deps.draw(cv, labelCenter, lineY);
+        if (objUnit) {
+          const dividerX = leftX + selfW + DIVIDER_GAP;
+          cv.line(dividerX, lineY - DIVIDER_ON, dividerX, lineY);
+          objUnit.draw(cv, dividerX + DIVIDER_GAP + objUnit.width / 2, lineY);
+        }
+      },
+    };
   }
 
-  /// Draws a straight baseline segment carrying one head word plus its
-  /// dependents (modifiers, preps, adverbial verbals). Returns the segment width.
-  function drawStraightSlot(cv, measure, x, baseY, head, modifiers, preps, verbals) {
-    const width = Math.max(
-      measure(head, FONT_SIZE) + 2 * WORD_PAD_X,
-      belowWidth(measure, modifiers));
-    cv.line(x, baseY, x + width, baseY);
-    const center = x + width / 2;
-    cv.text(center, baseY - WORD_LIFT, head, FONT_SIZE);
-    drawDependents(cv, measure, modifiers, preps, verbals, center, baseY);
-    return width;
+  /// An adverbial verbal ("came to help"): hangs below its head on a plain
+  /// vertical stem, its own line drawn at the bottom of the stem.
+  function buildVerbalLeg(measure, v, subs) {
+    const vUnit = buildVerbalUnit(measure, v, subs);
+    return {
+      width: vUnit.width,
+      draw(cv, x, baseY) {
+        const centerX = x + vUnit.width / 2;
+        const lineY = baseY + STAND_H;
+        cv.line(centerX, baseY, centerX, lineY);
+        vUnit.draw(cv, x, lineY);
+      },
+    };
   }
 
-  /// The text shown for a verbal, e.g. "to leave" or "swimming".
-  function verbalLabel(v) {
-    return (v.marker ? v.marker + " " : "") + v.head;
+  /// A verbal acting as a noun (gerund/infinitive subject or object): its line
+  /// rises on a pedestal from the slot it occupies.
+  function buildVerbalNounUnit(measure, v, subs) {
+    const vUnit = buildVerbalUnit(measure, v, subs);
+    const width = vUnit.width + 2 * WORD_PAD_X;
+    return {
+      width,
+      draw(cv, centerX, baseY) {
+        const platY = baseY - STAND_H;
+        cv.line(centerX, baseY, centerX, platY);
+        vUnit.draw(cv, centerX - vUnit.width / 2, platY);
+      },
+    };
   }
 
-  /// Horizontal room a verbal (with its object) needs on its line.
-  function verbalContentWidth(measure, v) {
-    let w = Math.max(
-      measure(verbalLabel(v), FONT_SIZE) + 2 * WORD_PAD_X,
-      belowWidth(measure, v.adverbs));
-    if (v.object) w += 2 * DIVIDER_GAP + nounCellWidth(measure, v.object);
-    return w;
-  }
-
-  /// Draws a verbal on a horizontal line at (x, lineY): its label, its
-  /// adverbs/preps below, and its own object past a small divider. A gerund gets
-  /// a step notch at the left to mark it. Returns the width used.
-  function drawVerbal(cv, measure, v, x, lineY) {
-    const headW = Math.max(
-      measure(verbalLabel(v), FONT_SIZE) + 2 * WORD_PAD_X,
-      belowWidth(measure, v.adverbs));
-    if (v.verbalKind === "gerund") {
-      cv.line(x, lineY, x + STEP, lineY - STEP);
-      cv.line(x + STEP, lineY - STEP, x + 2 * STEP, lineY - STEP);
-      cv.line(x + 2 * STEP, lineY - STEP, x + 2 * STEP, lineY);
-    }
-    cv.line(x, lineY, x + headW, lineY);
-    const hc = x + headW / 2;
-    cv.text(hc, lineY - WORD_LIFT, verbalLabel(v), FONT_SIZE);
-    drawDependents(cv, measure, v.adverbs, v.preps, [], hc, lineY);
-    let cx = x + headW;
-    if (v.object) {
-      cx += DIVIDER_GAP;
-      cv.line(cx, lineY - DIVIDER_ON, cx, lineY);
-      cx += DIVIDER_GAP;
-      cx += drawStraightSlot(
-        cv, measure, cx, lineY, v.object.head, v.object.modifiers, v.object.preps);
-    }
-    return cx - x;
-  }
-
-  /// Draws a verbal acting as a noun (subject / object) on a stand rising from
-  /// its slot. Returns the slot width.
-  function drawVerbalNoun(cv, measure, v, x, baseY) {
-    const vw = verbalContentWidth(measure, v);
-    const width = vw + 2 * WORD_PAD_X;
-    const platY = baseY - STAND_H;
-    const px = x + width / 2;
-    cv.line(px, baseY, px, platY); // the stand
-    drawVerbal(cv, measure, v, px - vw / 2, platY);
-    return width;
-  }
-
-  /// Draws a compound slot (two or more conjuncts) as stacked branches that
-  /// meet at an apex, joined by a dashed line bearing the coordinator.
-  /// `apexSide` is "right" for a compound subject, "left" otherwise.
-  function drawCompoundSlot(cv, measure, x, baseY, conjuncts, conj, apexSide) {
-    let branchW = 0;
-    for (const c of conjuncts) {
-      const headW = measure(c.head, FONT_SIZE) + 2 * WORD_PAD_X;
-      branchW = Math.max(branchW, headW, belowWidth(measure, c.modifiers));
-    }
-    const width = branchW + APEX_RUN;
-    const apexX = apexSide === "right" ? x + width : x;
-    const branchLeft = apexSide === "right" ? x : x + APEX_RUN;
-    const branchRight = branchLeft + branchW;
-
-    const n = conjuncts.length;
-    const first = -((n - 1) / 2);
-    conjuncts.forEach((c, i) => {
-      const by = baseY + (first + i) * BRANCH_OFFSET;
-      cv.line(branchLeft, by, branchRight, by); // branch line
-      const near = apexSide === "right" ? branchRight : branchLeft;
-      cv.line(near, by, apexX, baseY); // diagonal to the apex
-      const center = (branchLeft + branchRight) / 2;
-      cv.text(center, by - WORD_LIFT, c.head, FONT_SIZE);
-      drawDependents(cv, measure, c.modifiers, c.preps, [], center, by);
-    });
-
-    // Dashed coordinator line joins the branches at their open end (away from
-    // the apex), with the conjunction written just outside the words so it never
-    // sits on top of them.
-    const topY = baseY + first * BRANCH_OFFSET;
-    const botY = baseY + (first + n - 1) * BRANCH_OFFSET;
-    const openX = apexSide === "right" ? branchLeft : branchRight;
-    cv.line(openX, topY, openX, botY, true);
-    if (conj) {
-      const lx = apexSide === "right" ? openX - 6 : openX + 6;
-      cv.prims.push({
-        kind: "text", x: lx, y: baseY + MOD_FONT_SIZE * 0.35,
-        text: conj, size: MOD_FONT_SIZE,
-        anchor: apexSide === "right" ? "end" : "start", angle: 0,
-      });
-      const lw = measure(conj, MOD_FONT_SIZE) + 6;
-      if (apexSide === "right") cv.bounds.minX = Math.min(cv.bounds.minX, lx - lw);
-      else cv.bounds.maxX = Math.max(cv.bounds.maxX, lx + lw);
-    }
-    return width;
-  }
-
-  /// Lays out a whole clause. Returns `{ prims, viewBox }`.
   /// A short baseline segment standing in a slot for a clause that is drawn
-  /// below and joined by a connector. Returns its width.
-  function drawClauseStand(cv, x, baseY) {
-    const W = 54;
-    cv.line(x, baseY, x + W, baseY);
-    return W;
+  /// separately, below, and joined by a connector. Records its own drawn
+  /// center into `entry.anchorX` so the caller can connect to it afterward.
+  function buildClauseStandUnit(entry) {
+    const width = 54;
+    return {
+      width,
+      draw(cv, centerX, baseY) {
+        cv.line(centerX - width / 2, baseY, centerX + width / 2, baseY);
+        entry.anchorX = centerX;
+      },
+    };
+  }
+
+  /// A plain noun/adjective slot: a baseline segment carrying the head word,
+  /// with its modifiers and prepositional phrases hanging below it in one row.
+  function buildNounUnit(measure, np, subs, posOverride) {
+    const headLabel = (np && np.head) || "?";
+    const headW = measure(headLabel, FONT_SIZE) + 2 * WORD_PAD_X;
+    const legs = [];
+    for (const m of (np && np.modifiers) || []) legs.push(buildModifierLeg(measure, m, posOfMod(m)));
+    for (const p of (np && np.preps) || []) legs.push(buildPrepLeg(measure, p, subs));
+    const deps = buildDependentsRow(legs);
+    const width = Math.max(headW, deps.width);
+    return {
+      width,
+      draw(cv, centerX, baseY) {
+        cv.line(centerX - width / 2, baseY, centerX + width / 2, baseY);
+        cv.text(centerX, baseY - WORD_LIFT, headLabel, FONT_SIZE, "middle", 0, posOverride || posOfNoun(headLabel));
+        deps.draw(cv, centerX, baseY);
+      },
+    };
+  }
+
+  /// A compound slot (two or more conjuncts) as stacked branches meeting at an
+  /// apex, joined by a dashed line bearing the coordinator. `apexSide` is
+  /// "right" for a compound subject, "left" otherwise.
+  function buildCompoundUnit(measure, conjuncts, conj, apexSide, subs, posOverride) {
+    const branches = conjuncts.map((c) => buildNounUnit(measure, c, subs, posOverride));
+    const branchW = Math.max(...branches.map((b) => b.width));
+    const width = branchW + APEX_RUN;
+    const n = branches.length;
+    const first = -((n - 1) / 2);
+    return {
+      width,
+      draw(cv, centerX, baseY) {
+        const apexX = apexSide === "right" ? centerX + width / 2 : centerX - width / 2;
+        const branchLeft = apexSide === "right" ? centerX - width / 2 : centerX - width / 2 + APEX_RUN;
+        const branchRight = branchLeft + branchW;
+        branches.forEach((b, i) => {
+          const by = baseY + (first + i) * BRANCH_OFFSET;
+          cv.line(branchLeft, by, branchRight, by);
+          const near = apexSide === "right" ? branchRight : branchLeft;
+          cv.line(near, by, apexX, baseY);
+          b.draw(cv, (branchLeft + branchRight) / 2, by);
+        });
+        const topY = baseY + first * BRANCH_OFFSET;
+        const botY = baseY + (first + n - 1) * BRANCH_OFFSET;
+        const openX = apexSide === "right" ? branchLeft : branchRight;
+        cv.line(openX, topY, openX, botY, true);
+        if (conj) {
+          cv.text(
+            apexSide === "right" ? openX - 6 : openX + 6, baseY + MOD_FONT_SIZE * 0.35,
+            conj, MOD_FONT_SIZE, apexSide === "right" ? "end" : "start", 0, "conjunction");
+        }
+      },
+    };
+  }
+
+  /// Dispatches a noun slot to the right unit builder: a subordinate noun
+  /// clause (on a stand, drawn separately below), a verbal acting as a noun, a
+  /// compound (conjuncts), or a plain noun phrase. `subs` collects subordinate
+  /// clauses discovered anywhere in the tree so the caller can draw them below.
+  /// `apexSide` only matters for a compound: "right" opens the fork toward a
+  /// following verb (used for the subject slot), "left" otherwise.
+  function buildNoun(measure, np, subs, apexSide) {
+    if (!np) return buildNounUnit(measure, null, subs);
+    if (np.nounClause) {
+      const entry = { clause: np.nounClause, connector: np.connector, relation: "noun", anchorX: null };
+      subs.push(entry);
+      return buildClauseStandUnit(entry);
+    }
+    if (np.verbalKind) return buildVerbalNounUnit(measure, np, subs);
+    if (np.conjuncts && np.conjuncts.length) {
+      return buildCompoundUnit(measure, np.conjuncts, np.conj, apexSide || "left", subs);
+    }
+    return buildNounUnit(measure, np, subs);
+  }
+
+  /// Builds the verb's own slot: its head word plus indirect object, adverbs,
+  /// prepositional phrases, and adverbial verbals hanging below it in one row —
+  /// or, for a compound verb, a stacked-branch unit.
+  function buildVerbUnit(measure, verb, subs) {
+    if (verb.conjuncts && verb.conjuncts.length) {
+      const conjNPs = verb.conjuncts.map((c) => ({ head: c.head, modifiers: [], preps: [] }));
+      return buildCompoundUnit(measure, conjNPs, verb.conj, "left", subs, "verb");
+    }
+    const label = verb.head || "(verb)";
+    const headW = measure(label, FONT_SIZE) + 2 * WORD_PAD_X;
+    const legs = [];
+    if (verb.indirectObject) legs.push(buildStemLeg(measure, verb.indirectObject, subs, null));
+    for (const a of verb.adverbs || []) legs.push(buildModifierLeg(measure, a, "adverb"));
+    for (const p of verb.preps || []) legs.push(buildPrepLeg(measure, p, subs));
+    for (const v of verb.verbals || []) legs.push(buildVerbalLeg(measure, v, subs));
+    const deps = buildDependentsRow(legs);
+    const width = Math.max(headW, deps.width);
+    return {
+      width,
+      draw(cv, centerX, baseY) {
+        cv.line(centerX - width / 2, baseY, centerX + width / 2, baseY);
+        cv.text(centerX, baseY - WORD_LIFT, label, FONT_SIZE, "middle", 0, "verb");
+        deps.draw(cv, centerX, baseY);
+      },
+    };
+  }
+
+  /// Builds one clause's subject | verb (| complement) baseline. Subordinate
+  /// clauses discovered anywhere inside (noun/adverb/relative) are collected in
+  /// the returned `subs`, to be laid out and connected by the caller.
+  function buildClause(measure, cl) {
+    const subs = [];
+
+    let subjectUnit;
+    if (cl.subject && cl.subject.nounClause) {
+      const entry = { clause: cl.subject.nounClause, connector: cl.subject.connector, relation: "noun", anchorX: null };
+      subs.push(entry);
+      subjectUnit = buildClauseStandUnit(entry);
+    } else {
+      subjectUnit = buildNoun(measure, cl.subject, subs, "right");
+    }
+
+    const verbUnit = buildVerbUnit(measure, cl.verb, subs);
+
+    let complementUnit = null;
+    let complementKind = null;
+    const cm = cl.complement;
+    if (cm && (cm.kind === "object" || cm.kind === "nounClause")) {
+      complementKind = "object";
+      if (cm.kind === "nounClause") {
+        const entry = { clause: cm.clause, connector: cm.connector, relation: "noun", anchorX: null };
+        subs.push(entry);
+        complementUnit = buildClauseStandUnit(entry);
+      } else if (cm.verbal) {
+        complementUnit = buildVerbalNounUnit(measure, cm.verbal, subs);
+      } else {
+        complementUnit = buildNoun(measure, cm.np, subs);
+      }
+    } else if (cm && cm.kind === "subjectComplement") {
+      complementKind = "subjectComplement";
+      complementUnit = cm.np
+        ? buildNoun(measure, cm.np, subs)
+        : buildNounUnit(measure, { head: cm.word || "?", modifiers: [], preps: [] }, subs, "adjective");
+    }
+
+    for (const rc of cl.relativeClauses || []) {
+      subs.push({ clause: rc.clause, connector: null, relation: "relative", anchorAfterSubject: true });
+    }
+    for (const ac of cl.adverbClauses || []) {
+      subs.push({ clause: ac.clause, connector: ac.connector, relation: "adverb" });
+    }
+
+    const complementGap = complementKind === "object" ? 2 * DIVIDER_GAP : DIVIDER_GAP;
+    const width = subjectUnit.width + 2 * DIVIDER_GAP + verbUnit.width
+      + (complementUnit ? complementGap + complementUnit.width : 0);
+
+    return {
+      width,
+      subs,
+      draw(cv, leftX, baseY) {
+        let x = leftX;
+        const subjCenter = x + subjectUnit.width / 2;
+        subjectUnit.draw(cv, subjCenter, baseY);
+        x += subjectUnit.width + DIVIDER_GAP;
+        const verbDividerX = x;
+        cv.line(x, baseY - DIVIDER_CROSS, x, baseY + DIVIDER_CROSS);
+        x += DIVIDER_GAP;
+        const verbCenter = x + verbUnit.width / 2;
+        verbUnit.draw(cv, verbCenter, baseY);
+        x += verbUnit.width;
+
+        if (complementUnit) {
+          if (complementKind === "object") {
+            x += DIVIDER_GAP;
+            cv.line(x, baseY - DIVIDER_ON, x, baseY);
+            x += DIVIDER_GAP;
+          } else {
+            x += DIVIDER_GAP;
+            cv.line(x, baseY, x - COMPLEMENT_LEAN, baseY - DIVIDER_ON);
+          }
+          complementUnit.draw(cv, x + complementUnit.width / 2, baseY);
+        }
+
+        for (const s of subs) if (s.anchorAfterSubject) s.anchorX = subjCenter;
+        return { verbDividerX, subjCenter };
+      },
+    };
   }
 
   /// Copies another laid-out diagram's primitives into `cv`, shifted by (dx,dy).
   function mergeTranslated(cv, laidOut, dx, dy) {
     for (const p of laidOut.prims) {
       if (p.kind === "line") cv.line(p.x1 + dx, p.y1 + dy, p.x2 + dx, p.y2 + dy, p.dashed);
-      else cv.text(p.x + dx, p.y + dy, p.text, p.size, p.anchor, p.angle);
+      else cv.text(p.x + dx, p.y + dy, p.text, p.size, p.anchor, p.angle, p.pos);
     }
   }
 
-  function layout(clause, measure) {
-    measure = measure || makeMeasurer();
+  /// Lays out one clause and every subordinate clause reachable from it, each
+  /// on its own baseline below and joined by a dashed connector: an adverb
+  /// clause aligns verb-under-verb with the subordinator written on the dash;
+  /// a relative/noun clause hangs under its anchor with the connector alongside.
+  /// Returns `{ prims, viewBox, verbDividerX }`.
+  function rkLayoutClause(clause, measure) {
     const cv = makeCanvas();
-    const baseY = BASELINE_Y;
-    let x = LEFT_MARGIN;
-    const subs = []; // subordinate clauses, drawn below the main line
-    let subjectCenterX = x;
-    let objectCenterX = 0;
+    const built = buildClause(measure, clause);
+    const drawn = built.draw(cv, LEFT_MARGIN, BASE_Y);
 
-    // Subject.
-    if (clause.subject.nounClause) {
-      const w = drawClauseStand(cv, x, baseY);
-      subjectCenterX = x + w / 2;
-      subs.push({
-        clause: clause.subject.nounClause, connector: clause.subject.connector,
-        anchorX: subjectCenterX, relation: "noun",
-      });
-      x += w;
-    } else if (clause.subject.verbalKind) {
-      const w = drawVerbalNoun(cv, measure, clause.subject, x, baseY);
-      subjectCenterX = x + w / 2;
-      x += w;
-    } else if (clause.subject.conjuncts && clause.subject.conjuncts.length) {
-      const w = drawCompoundSlot(
-        cv, measure, x, baseY, clause.subject.conjuncts, clause.subject.conj, "right");
-      subjectCenterX = x + w / 2;
-      x += w;
-    } else {
-      const w = drawStraightSlot(
-        cv, measure, x, baseY, clause.subject.head,
-        clause.subject.modifiers, clause.subject.preps);
-      subjectCenterX = x + w / 2;
-      x += w;
-    }
-
-    // Subject | verb divider crosses the baseline.
-    x += DIVIDER_GAP;
-    const verbDividerX = x;
-    cv.line(x, baseY - DIVIDER_CROSS, x, baseY + DIVIDER_CROSS);
-    x += DIVIDER_GAP;
-
-    // Verb (possibly compound). An indirect object hangs under the verb on a
-    // leg drawn like a prepositional phrase but with no preposition word.
-    let verbCenterX = x;
-    if (clause.verb.conjuncts && clause.verb.conjuncts.length) {
-      const w = drawCompoundSlot(
-        cv, measure, x, baseY, clause.verb.conjuncts, clause.verb.conj, "left");
-      verbCenterX = x + w / 2;
-      x += w;
-    } else {
-      const io = clause.verb.indirectObject;
-      const verbPreps = io
-        ? [{ preposition: "", object: io }].concat(clause.verb.preps)
-        : clause.verb.preps;
-      const w = drawStraightSlot(
-        cv, measure, x, baseY, clause.verb.head, clause.verb.adverbs, verbPreps,
-        clause.verb.verbals);
-      verbCenterX = x + w / 2;
-      x += w;
-    }
-
-    // Complement: object / noun-clause object (on a stand) / subject complement.
-    if (clause.complement) {
-      if (clause.complement.kind === "object" || clause.complement.kind === "nounClause") {
-        x += DIVIDER_GAP;
-        cv.line(x, baseY - DIVIDER_ON, x, baseY); // sits on the baseline
-        x += DIVIDER_GAP;
-        if (clause.complement.kind === "nounClause") {
-          const w = drawClauseStand(cv, x, baseY);
-          objectCenterX = x + w / 2;
-          subs.push({
-            clause: clause.complement.clause, connector: clause.complement.connector,
-            anchorX: objectCenterX, relation: "noun",
-          });
-          x += w;
-        } else if (clause.complement.verbal) {
-          const w = drawVerbalNoun(cv, measure, clause.complement.verbal, x, baseY);
-          objectCenterX = x + w / 2;
-          x += w;
-        } else {
-          const np = clause.complement.np;
-          let w;
-          if (np.conjuncts && np.conjuncts.length) {
-            w = drawCompoundSlot(cv, measure, x, baseY, np.conjuncts, np.conj, "left");
-          } else {
-            w = drawStraightSlot(cv, measure, x, baseY, np.head, np.modifiers, np.preps);
-          }
-          objectCenterX = x + w / 2;
-          x += w;
-        }
-      } else {
-        // Subject complement: a short line that leans back toward the subject.
-        x += DIVIDER_GAP;
-        cv.line(x, baseY, x - COMPLEMENT_LEAN, baseY - DIVIDER_ON);
-        x += DIVIDER_GAP;
-        const cc = clause.complement;
-        if (cc.np) {
-          x += drawStraightSlot(cv, measure, x, baseY, cc.np.head, cc.np.modifiers, cc.np.preps);
-        } else {
-          x += drawStraightSlot(cv, measure, x, baseY, cc.word || "?", [], []);
-        }
-      }
-    }
-
-    // Adverb clauses align verb-under-verb with the main clause; relative
-    // clauses hang under their antecedent (approximated as the subject).
-    for (const a of clause.adverbClauses || []) {
-      subs.push({ clause: a.clause, connector: a.connector, relation: "adverb" });
-    }
-    for (const rc of clause.relativeClauses || []) {
-      subs.push({
-        clause: rc.clause, connector: null, anchorX: subjectCenterX, relation: "relative",
-      });
-    }
-
-    // Draw each subordinate clause on its own baseline below. An adverb clause is
-    // aligned so its verb sits under the main verb and joined by a dashed line
-    // between the two verbs with the subordinator written vertically on it.
-    // Relative/noun clauses hang under their anchor with a small connector label.
-    for (const s of subs) {
+    for (const s of built.subs) {
       if (!s.clause) continue;
-      const laid = layout(s.clause, measure);
+      const laid = rkLayoutClause(s.clause, measure);
       const belowY = cv.bounds.maxY + CLAUSE_GAP;
-      const dy = belowY - BASELINE_Y;
-      let connX, dx;
+      let connX, dx, topY;
       if (s.relation === "adverb") {
-        dx = verbDividerX - laid.verbDividerX;
-        connX = verbDividerX;
+        dx = drawn.verbDividerX - laid.verbDividerX;
+        connX = drawn.verbDividerX;
+        topY = BASE_Y + DIVIDER_CROSS;
       } else {
-        dx = s.anchorX - (laid.viewBox.x + laid.viewBox.w / 2);
-        connX = s.anchorX;
+        const anchorX = s.anchorX != null ? s.anchorX : drawn.subjCenter;
+        dx = anchorX - (laid.viewBox.x + laid.viewBox.w / 2);
+        connX = anchorX;
+        topY = BASE_Y;
       }
-      mergeTranslated(cv, laid, dx, dy);
-      const topY = baseY + (s.relation === "adverb" ? DIVIDER_CROSS : 0);
+      mergeTranslated(cv, laid, dx, belowY - BASE_Y);
       const botY = belowY - (s.relation === "adverb" ? DIVIDER_CROSS : 0);
       cv.line(connX, topY, connX, botY, true);
       if (s.connector) {
         if (s.relation === "adverb") {
-          cv.prims.push({
-            kind: "text", x: connX - 2, y: (topY + botY) / 2,
-            text: s.connector, size: MOD_FONT_SIZE, anchor: "middle", angle: -90,
-          });
+          cv.text(connX - 2, (topY + botY) / 2, s.connector, MOD_FONT_SIZE, "middle", -90, "conjunction");
         } else {
-          cv.text(connX + 8, (topY + botY) / 2, s.connector, MOD_FONT_SIZE, "start", 0);
+          cv.text(connX + 8, (topY + botY) / 2, s.connector, MOD_FONT_SIZE, "start", 0, "conjunction");
         }
       }
     }
 
     const b = cv.bounds;
     const vb = {
-      x: b.minX - CANVAS_PAD,
-      y: b.minY - CANVAS_PAD,
-      w: b.maxX - b.minX + 2 * CANVAS_PAD,
-      h: b.maxY - b.minY + 2 * CANVAS_PAD,
+      x: b.minX - CANVAS_PAD, y: b.minY - CANVAS_PAD,
+      w: b.maxX - b.minX + 2 * CANVAS_PAD, h: b.maxY - b.minY + 2 * CANVAS_PAD,
     };
-    return { prims: cv.prims, viewBox: vb, verbDividerX };
+    return { prims: cv.prims, viewBox: vb, verbDividerX: drawn.verbDividerX };
+  }
+
+  /// Lays out a compound sentence: each independent clause on its own stacked
+  /// baseline, connected verb-to-verb by a stepped dashed line bearing the
+  /// coordinator.
+  function rkLayoutCompound(sentence, measure) {
+    const cv = makeCanvas();
+    let dy = 0;
+    let prevPoint = null;
+    for (const cl of sentence.clauses) {
+      const laid = rkLayoutClause(cl, measure);
+      const shiftX = LEFT_MARGIN - laid.viewBox.x;
+      const shiftY = dy - laid.viewBox.y;
+      mergeTranslated(cv, laid, shiftX, shiftY);
+      const point = { x: laid.verbDividerX + shiftX, y: BASE_Y + shiftY };
+      if (prevPoint) {
+        const midY = (prevPoint.y + point.y) / 2;
+        cv.line(prevPoint.x, prevPoint.y, prevPoint.x, midY, true);
+        cv.line(prevPoint.x, midY, point.x, midY, true);
+        cv.line(point.x, midY, point.x, point.y, true);
+        cv.text((prevPoint.x + point.x) / 2, midY - 6, sentence.conj || "and", MOD_FONT_SIZE, "middle", 0, "conjunction");
+      }
+      prevPoint = point;
+      dy += laid.viewBox.h + CLAUSE_GAP;
+    }
+    const b = cv.bounds;
+    const vb = {
+      x: b.minX - CANVAS_PAD, y: b.minY - CANVAS_PAD,
+      w: b.maxX - b.minX + 2 * CANVAS_PAD, h: b.maxY - b.minY + 2 * CANVAS_PAD,
+    };
+    return { prims: cv.prims, viewBox: vb };
+  }
+
+  /// Entry point: lays out a Clause or a CompoundSentence `{conj, clauses}` in
+  /// the classic Reed-Kellogg style.
+  function rkLayout(topClause, measure) {
+    measure = measure || makeMeasurer();
+    if (topClause && topClause.clauses && topClause.clauses.length) {
+      return rkLayoutCompound(topClause, measure);
+    }
+    return rkLayoutClause(topClause, measure);
   }
 
   // ===========================================================================
@@ -1284,6 +1342,33 @@
     return svg;
   }
 
+  /// Draws a Reed-Kellogg layout's primitives (lines + rotated, POS-colored
+  /// text) as SVG.
+  function renderRK(laidOut) {
+    const vb = laidOut.viewBox;
+    const svg = svgEl("svg", {
+      viewBox: `${vb.x} ${vb.y} ${vb.w} ${vb.h}`,
+      width: Math.max(1, Math.round(vb.w)), height: Math.max(1, Math.round(vb.h)),
+      class: "diagram",
+    });
+    for (const p of laidOut.prims) {
+      if (p.kind === "line") {
+        const attrs = { x1: p.x1, y1: p.y1, x2: p.x2, y2: p.y2, class: "rk-line" };
+        if (p.dashed) attrs["stroke-dasharray"] = "4 3";
+        svg.appendChild(svgEl("line", attrs));
+      } else {
+        const t = svgEl("text", {
+          x: p.x, y: p.y, class: "rk-word" + (p.pos ? " rk-word-" + p.pos : ""),
+          "text-anchor": p.anchor, "font-size": p.size,
+        });
+        if (p.angle) t.setAttribute("transform", `rotate(${p.angle} ${p.x} ${p.y})`);
+        t.textContent = p.text;
+        svg.appendChild(t);
+      }
+    }
+    return svg;
+  }
+
   /// Normalizes a sentence for bundled-parse lookup (trim, collapse spaces,
   /// lowercase) so small typing differences still match.
   function normalizeSentence(s) {
@@ -1292,8 +1377,8 @@
 
   let bundledMap = null;
 
-  /// Builds the lookup of Claude-authored parses from `root.RK_DIAGRAMS`, which
-  /// the build step inlines from `diagrams.json`. Accepts either an array of
+  /// Builds the lookup of Claude-authored parses from `root.RK_DIAGRAMS`,
+  /// which each file in `parses/` pushes into. Accepts either an array of
   /// `{ sentence, clause }` entries or an object keyed by sentence.
   function diagramMap() {
     if (bundledMap) return bundledMap;
@@ -1309,17 +1394,28 @@
     return bundledMap;
   }
 
-  /// Full pipeline for one sentence. Returns `{ clause, laidOut, notes, source }`
-  /// or `{ error }`. A Claude-authored parse (bundled in `diagrams.json`) is
-  /// preferred when present; otherwise the offline heuristic runs.
-  function diagram(sentence) {
+  /// Clears the bundled-parse cache so a newly `require()`d `parses/<slug>.js`
+  /// (pushed onto `root.RK_DIAGRAMS` after this module already ran) is picked
+  /// up on the next `diagram()` call. Used by server.js after writing a fresh
+  /// LLM-generated parse to disk within the same process.
+  function invalidateDiagramCache() {
+    bundledMap = null;
+  }
+
+  /// Full pipeline for one sentence. `style` is `"rk"` (classic Reed-Kellogg,
+  /// the default) or `"tree"` (color-coded dagre grammar tree). Returns
+  /// `{ clause, laidOut, notes, source }` or `{ error }`. A Claude-authored
+  /// parse (bundled from parses/) is preferred when present; otherwise the
+  /// offline heuristic runs.
+  function diagram(sentence, style) {
+    const layoutFn = style === "tree" ? graphLayout : rkLayout;
     const bundled = diagramMap()[normalizeSentence(sentence)];
     if (bundled) {
       const notes = [];
       if (bundled.unplaced && bundled.unplaced.length) {
         notes.push("Words not placed: " + bundled.unplaced.join(", ") + ".");
       }
-      return { clause: bundled, laidOut: graphLayout(bundled), notes, source: "claude" };
+      return { clause: bundled, laidOut: layoutFn(bundled), notes, source: "claude" };
     }
 
     const tagged = tag(sentence);
@@ -1345,14 +1441,17 @@
       }
       notes.push(result.clause.unplaced.join(", ") + ".");
     }
-    return { clause: result.clause, laidOut: graphLayout(result.clause), notes, source: "heuristic" };
+    return { clause: result.clause, laidOut: layoutFn(result.clause), notes, source: "heuristic" };
   }
 
   // ===========================================================================
   // Public surface
   // ===========================================================================
 
-  const api = { tag, analyze, layout, graphLayout, render, diagram, roleOf, makeMeasurer };
+  const api = {
+    tag, analyze, rkLayout, graphLayout, render, renderRK, diagram, roleOf, makeMeasurer,
+    invalidateDiagramCache,
+  };
   root.ReedKellogg = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 
@@ -1367,44 +1466,129 @@
         + "like “The dog chased the cat.”",
     };
 
-    function run(sentence) {
+    let currentStyle = "rk";
+
+    function renderCurrent(sentence) {
       const out = document.getElementById("diagram");
       const notesEl = document.getElementById("notes");
       out.innerHTML = "";
       notesEl.textContent = "";
       notesEl.className = "notes";
 
-      const result = diagram(sentence);
+      const result = diagram(sentence, currentStyle);
       if (result.error) {
         notesEl.className = "notes error";
         notesEl.textContent = ERRORS[result.error] || "Could not diagram that sentence.";
         return;
       }
-      out.appendChild(render(result.laidOut));
+      out.appendChild(currentStyle === "tree" ? render(result.laidOut) : renderRK(result.laidOut));
       const parts = [];
-      if (result.source === "claude") parts.push("✓ Accurate parse by Claude.");
+      if (result.source === "claude") parts.push("✓ Accurate parse.");
       if (result.notes.length) parts.push(result.notes.join(" "));
       notesEl.textContent = parts.join(" ");
     }
 
+    /// Loads parses/<slug>.js into the page if it isn't already loaded (each
+    /// parse file self-registers into RK_DIAGRAMS on execution, so loading it
+    /// twice would duplicate entries — track what's been loaded this session).
+    const loadedParseSlugs = new Set();
+    function loadParseScript(slug) {
+      if (loadedParseSlugs.has(slug)) return Promise.resolve();
+      loadedParseSlugs.add(slug);
+      return new Promise((resolve, reject) => {
+        const script = document.createElement("script");
+        script.src = "parses/" + slug + ".js";
+        script.onload = () => resolve();
+        script.onerror = () => reject(new Error("Could not load parses/" + slug + ".js"));
+        document.body.appendChild(script);
+      });
+    }
+
+    function selectedParser() {
+      const checked = document.querySelector('input[name="parser"]:checked');
+      return checked ? checked.value : "heuristic";
+    }
+
+    /// Asks the running server (server.js) for a live LLM parse of the
+    /// current sentence via POST /api/parse, loads the resulting parse file
+    /// into the page, and re-renders — no page reload needed. The server
+    /// caches the result to parses/<slug>.js so later visits pick it up via
+    /// the normal parses/_list.js loader.
+    async function requestAccurateParse(sentence) {
+      const button = document.getElementById("processButton");
+      const notesEl = document.getElementById("notes");
+      button.disabled = true;
+      const previousLabel = button.textContent;
+      button.textContent = "Parsing…";
+      notesEl.className = "notes";
+      notesEl.textContent = "Asking the LLM for an accurate parse…";
+      try {
+        const response = await fetch("/api/parse", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sentence }),
+        });
+        const result = await response.json();
+        if (!response.ok || !result.ok) {
+          throw new Error(result.error || ("Request failed with status " + response.status));
+        }
+        await loadParseScript(result.slug);
+        invalidateDiagramCache();
+        renderCurrent(sentence);
+      } catch (e) {
+        notesEl.className = "notes error";
+        notesEl.textContent = "Accurate parse failed: " + (e && e.message || e);
+      } finally {
+        button.disabled = false;
+        button.textContent = previousLabel;
+      }
+    }
+
+    /// Runs the sentence through whichever parser the radio group selects:
+    /// the instant offline heuristic, or a live LLM parse via the server.
+    function processSentence(sentence) {
+      const notesEl = document.getElementById("notes");
+      if (!sentence.trim()) {
+        notesEl.className = "notes error";
+        notesEl.textContent = ERRORS.empty;
+        return;
+      }
+      if (selectedParser() === "ai") {
+        requestAccurateParse(sentence);
+      } else {
+        renderCurrent(sentence);
+      }
+    }
+
     function init() {
       const input = document.getElementById("sentence");
-      const button = document.getElementById("diagramButton");
-      button.addEventListener("click", () => run(input.value));
+      const button = document.getElementById("processButton");
+      button.addEventListener("click", () => processSentence(input.value));
       input.addEventListener("keydown", (e) => {
-        if (e.key === "Enter") run(input.value);
+        if (e.key === "Enter") processSentence(input.value);
       });
       document.querySelectorAll("[data-example]").forEach((el) => {
         el.addEventListener("click", () => {
           input.value = el.getAttribute("data-example");
-          run(input.value);
+          processSentence(input.value);
+        });
+      });
+      document.querySelectorAll("[data-style]").forEach((el) => {
+        el.addEventListener("click", () => {
+          if (el.getAttribute("data-style") === currentStyle) return;
+          currentStyle = el.getAttribute("data-style");
+          document.querySelectorAll("[data-style]").forEach((b) => {
+            b.classList.toggle("active", b === el);
+          });
+          document.getElementById("legend").classList.toggle("style-rk", currentStyle === "rk");
+          if (input.value.trim()) renderCurrent(input.value);
         });
       });
       if (location.search.indexOf("test") !== -1) {
         showTests();
       } else {
         input.value = "The quick brown fox jumps over the lazy dog.";
-        run(input.value);
+        renderCurrent(input.value);
       }
     }
 
