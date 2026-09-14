@@ -1,32 +1,59 @@
-// Gemini provider: calls Gemini 2.5 Flash through Floodgate. Uses
-// unconstrained JSON mode (responseMimeType only) rather than a
-// responseSchema — Floodgate rejects the Clause IR's schema even at its
-// smallest flattened form with "too many states for serving" (see
-// clauseSchema.js for the full story) — so the shape is described in the
-// prompt instead, with llm/normalize.js and server.js's render-verify check
-// as the safety net.
+// Gemini provider: calls official Google Gemini API (gemini-3.6-flash by default).
+// Uses unconstrained JSON mode (responseMimeType only) with the Clause IR shape
+// described in prompt text (see clauseSchema.js), with llm/normalize.js and
+// server.js's render-verify check as the safety net.
 
 "use strict";
 
-const { getFloodgateToken, describeFloodgateError, USER_AGENT } = require("./provider.js");
+const { describeGeminiError, USER_AGENT } = require("./provider.js");
 const { PROMPT_INSTRUCTIONS } = require("./clauseSchema.js");
 
-const MODEL_ID = "gemini-2.5-flash";
+const MODEL_ID = process.env.GEMINI_MODEL || "gemini-3.6-flash";
 const ENDPOINT =
-  `https://floodgate.g.apple.com/api/gemini/v1/publishers/google/models/${MODEL_ID}:generateContent`;
+  `https://generativelanguage.googleapis.com/v1beta/models/${MODEL_ID}:generateContent`;
 
-/// Calls Gemini via Floodgate and returns the parsed Clause IR (either a
+/// Calls official Gemini API and returns the parsed Clause IR (either a
 /// single Clause, or `{ conj, clauses }` for a compound sentence — see
 /// clauseSchema.js). Throws with a readable message on any failure (auth,
 /// network, bad shape).
+function getApiKey() {
+  if (!process.env.GEMINI_API_KEY && !process.env.GEMINI_KEY) {
+    const fs = require("fs");
+    const path = require("path");
+    const envPath = path.join(__dirname, "..", ".env");
+    if (fs.existsSync(envPath)) {
+      const envText = fs.readFileSync(envPath, "utf8");
+      for (const line of envText.split("\n")) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith("#")) continue;
+        const eqIdx = trimmed.indexOf("=");
+        if (eqIdx !== -1) {
+          const key = trimmed.slice(0, eqIdx).trim();
+          let val = trimmed.slice(eqIdx + 1).trim();
+          if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+            val = val.slice(1, -1);
+          }
+          if (!process.env[key]) process.env[key] = val;
+        }
+      }
+    }
+  }
+  return process.env.GEMINI_API_KEY || process.env.GEMINI_KEY;
+}
+
 async function parseSentence(sentence) {
-  const token = await getFloodgateToken();
+  const apiKey = getApiKey();
+  if (!apiKey) {
+    throw new Error(
+      "GEMINI_API_KEY environment variable is not set. " +
+      "Please set it with: export GEMINI_API_KEY='your-key-here'");
+  }
 
   const response = await fetch(ENDPOINT, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      "Authorization": `Bearer ${token}`,
+      "x-goog-api-key": apiKey,
       "User-Agent": USER_AGENT,
     },
     body: JSON.stringify({
@@ -43,7 +70,7 @@ async function parseSentence(sentence) {
 
   if (!response.ok) {
     const bodyText = await response.text().catch(() => "");
-    throw new Error(describeFloodgateError(response.status, bodyText));
+    throw new Error(describeGeminiError(response.status, bodyText));
   }
 
   const result = await response.json();
@@ -69,3 +96,4 @@ async function parseSentence(sentence) {
 }
 
 module.exports = { parseSentence, MODEL_ID };
+

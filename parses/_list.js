@@ -16,6 +16,14 @@
     "the-old-lighthouse-keeper-repaired-the-broken-la",
     "why-did-the-committee-reject-the-proposal-despit",
     "the-book-that-she-recommended-became-a-bestselle",
+    "the-little-puppy-dog-jumped-and-barked-happily",
+    "the-little-puppy-dog-jumped-and-barked",
+    "somewhere-in-la-mancha-in-a-place-whose-name-i-d",
+    "it-is-a-truth-universally-acknowledged-that-a-si",
+    "the-knowledge-that-he-was-not-alone-now-was-stro",
+    "the-children-sang-a-song-and-gave-presents",
+    "my-parents-told-me-a-bedtime-story",
+    "although-it-was-raining-the-marathon-continued-a",
   ];
   for (var i = 0; i < files.length; i++) {
     document.write('<scr' + 'ipt src="parses/' + files[i] + '.js"><\/scr' + 'ipt>');

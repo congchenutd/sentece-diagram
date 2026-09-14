@@ -3,17 +3,16 @@
 // Code) in .claude/skills/reed-kellogg-parse/SKILL.md — keep the two in sync.
 //
 // An earlier version of this file built a strict `responseSchema` for
-// Gemini's structured-output mode, but Floodgate rejected it even at the
-// smallest, fully-flattened depth (0 levels of recursion, 365 schema nodes)
-// with: "The specified schema produces a constraint that has too many states
-// for serving." The Clause IR's shape (many optional/nullable branches,
-// several enums, self-referential noun phrases) apparently exceeds Gemini's
-// constrained-decoding budget regardless of how shallow we make it. So
-// instead we ask for `responseMimeType: "application/json"` (unconstrained
+// Gemini's structured-output mode, but Gemini constrained decoding limits
+// rejected it even at small flattened depths with schema state count limits.
+// The Clause IR's shape (many optional/nullable branches, several enums,
+// self-referential noun phrases) exceeds Gemini's constrained-decoding budget.
+// So instead we ask for `responseMimeType: "application/json"` (unconstrained
 // JSON mode, which works fine) and describe the exact shape and a worked
 // example in the prompt — the same information a schema would encode, just
 // as text — and lean on `llm/normalize.js` plus the render-verify check in
 // server.js as the safety net for anything the model gets wrong.
+
 
 "use strict";
 

@@ -1,25 +1,21 @@
 ---
 name: reed-kellogg-parse
-description: Use when the user asks to accurately parse or diagram a specific sentence for the Reed-Kellogg web app (index.html), or to add a sentence to it — especially questions or complex sentences the offline heuristic mis-parses.
+description: Use when the user asks to parse or diagram a specific sentence for the Reed-Kellogg web app (index.html), or to add a sentence to it.
 ---
 
 # reed-kellogg-parse
 
 ## Overview
 
-**This is now the fallback path.** The running app (`node server.js`)
-has an **Accurate parse** button that calls an LLM live via Floodgate
-(`llm/`) and writes the same `parses/<slug>.js` format this skill
-produces by hand — use that first. Fall back to this skill only when Floodgate
-or AppleConnect access isn't available (e.g. no GenAI onboarding, no network),
-or the user explicitly asks Claude Code to parse a sentence.
+**This is the fallback path.** The running app (`node server.js`)
+calls Gemini live via the official API (`llm/`) and writes the same
+`parses/<slug>.js` format this skill produces by hand — use that first.
+Fall back to this skill only when a Gemini API key isn't available
+(e.g. no GEMINI_API_KEY set, or no network access), or the user explicitly asks
+Claude Code to parse a sentence.
 
-The web app in this repo has three parse sources: a fast but limited
-offline heuristic, the live LLM path above, and Claude (you) via this skill —
-you parse a sentence into the app's grammar model (the "Clause IR") by hand
-and drop it into `parses/` as one small self-registering `.js`
-file per sentence. The app loads those files directly (no build step) and
-renders your parse exactly, labeled "Accurate parse by Claude".
+The web app in this repo loads parsed sentences from `parses/` as self-registering
+`.js` files (no build step) and renders your parse into the Clause IR model.
 
 Use this for anything the heuristic gets wrong: questions, passives, "despite"
 and other prepositions it doesn't know, and multi-clause or verbal-heavy

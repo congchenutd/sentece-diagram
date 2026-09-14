@@ -15,6 +15,26 @@ const { getProvider } = require("./llm/provider.js");
 const { normalizeTopLevel } = require("./llm/normalize.js");
 
 const ROOT = __dirname;
+
+// Automatically load environment variables from a local .env file if present
+const envPath = path.join(ROOT, ".env");
+if (fs.existsSync(envPath)) {
+  const envText = fs.readFileSync(envPath, "utf8");
+  for (const line of envText.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx !== -1) {
+      const key = trimmed.slice(0, eqIdx).trim();
+      let val = trimmed.slice(eqIdx + 1).trim();
+      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        val = val.slice(1, -1);
+      }
+      if (!process.env[key]) process.env[key] = val;
+    }
+  }
+}
+
 const PARSES_DIR = path.join(ROOT, "parses");
 const LIST_FILE = path.join(PARSES_DIR, "_list.js");
 const PORT = Number(process.env.PORT) || 5173;
@@ -23,7 +43,6 @@ const STATIC_FILES = {
   "/": "index.html",
   "/index.html": "index.html",
   "/app.js": "app.js",
-  "/compromise.min.js": "compromise.min.js",
   "/dagre.min.js": "dagre.min.js",
 };
 const CONTENT_TYPES = { ".html": "text/html", ".js": "text/javascript" };

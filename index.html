@@ -58,14 +58,6 @@
     }
     #processButton:hover { filter: brightness(1.07); }
     #processButton:disabled { opacity: 0.6; cursor: default; }
-    .parser-choice {
-      display: flex;
-      gap: 18px;
-      margin-bottom: 14px;
-      font-size: 14px;
-      color: var(--muted);
-    }
-    .parser-choice label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
     .examples { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 24px; }
     .examples span { color: var(--muted); font-size: 14px; align-self: center; }
     .examples button {
@@ -220,11 +212,6 @@
       <button id="processButton">Process</button>
     </div>
 
-    <div class="parser-choice" role="radiogroup" aria-label="Parser">
-      <label><input type="radio" name="parser" value="heuristic" checked> Heuristic</label>
-      <label><input type="radio" name="parser" value="ai"> AI</label>
-    </div>
-
     <div class="view-toggle" role="group" aria-label="Diagram style">
       <button data-style="rk" class="active">Reed-Kellogg</button>
       <button data-style="tree">Tree</button>
@@ -302,7 +289,6 @@
     </section>
   </div>
 
-  <script src="compromise.min.js"></script>
   <script src="dagre.min.js"></script>
   <!-- Claude-authored parses: one self-registering file per sentence in parses/,
        loaded via parses/_list.js (the skill maintains that list). No build step. -->

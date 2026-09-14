@@ -13,13 +13,17 @@ function isPlainObject(v) {
 
 function normalizeNounPhrase(np) {
   if (!isPlainObject(np) || typeof np.head !== "string" || !np.head) return null;
+  const conjuncts = Array.isArray(np.conjuncts)
+    ? np.conjuncts.map(normalizeNounPhrase).filter(Boolean)
+    : [];
+  if (conjuncts.length > 0 && conjuncts[0].head !== np.head) {
+    conjuncts.unshift({ head: np.head, modifiers: [], preps: [], conjuncts: [], conj: null });
+  }
   return {
     head: np.head,
     modifiers: Array.isArray(np.modifiers) ? np.modifiers.filter((m) => typeof m === "string") : [],
     preps: Array.isArray(np.preps) ? np.preps.map(normalizePrepPhrase).filter(Boolean) : [],
-    conjuncts: Array.isArray(np.conjuncts)
-      ? np.conjuncts.map(normalizeNounPhrase).filter(Boolean)
-      : [],
+    conjuncts,
     conj: typeof np.conj === "string" ? np.conj : null,
   };
 }
@@ -45,13 +49,17 @@ function normalizeVerbal(v) {
 
 function normalizeVerbPhrase(vp) {
   if (!isPlainObject(vp) || typeof vp.head !== "string" || !vp.head) return null;
+  const conjuncts = Array.isArray(vp.conjuncts)
+    ? vp.conjuncts.filter((c) => isPlainObject(c) && typeof c.head === "string" && c.head)
+    : [];
+  if (conjuncts.length > 0 && conjuncts[0].head !== vp.head) {
+    conjuncts.unshift({ head: vp.head });
+  }
   return {
     head: vp.head,
     adverbs: Array.isArray(vp.adverbs) ? vp.adverbs.filter((a) => typeof a === "string") : [],
     preps: Array.isArray(vp.preps) ? vp.preps.map(normalizePrepPhrase).filter(Boolean) : [],
-    conjuncts: Array.isArray(vp.conjuncts)
-      ? vp.conjuncts.filter((c) => isPlainObject(c) && typeof c.head === "string" && c.head)
-      : [],
+    conjuncts,
     conj: typeof vp.conj === "string" ? vp.conj : null,
     indirectObject: normalizeNounPhrase(vp.indirectObject),
     verbals: Array.isArray(vp.verbals) ? vp.verbals.map(normalizeVerbal).filter(Boolean) : [],

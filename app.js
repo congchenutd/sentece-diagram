@@ -40,583 +40,12 @@
   const MOD_COS = Math.cos(MOD_ANGLE_DEG * RAD);
   const MOD_SIN = Math.sin(MOD_ANGLE_DEG * RAD);
 
-  // ---------------------------------------------------------------------------
-  // Word lists — used where compromise's part-of-speech tag is unreliable.
-  // ---------------------------------------------------------------------------
-
-  const PREPOSITIONS = new Set([
-    "about", "above", "across", "after", "against", "along", "among", "around",
-    "at", "before", "behind", "below", "beneath", "beside", "between", "beyond",
-    "by", "down", "during", "except", "for", "from", "in", "inside", "into",
-    "near", "of", "off", "on", "onto", "out", "outside", "over", "past",
-    "since", "through", "throughout", "to", "toward", "towards", "under",
-    "underneath", "until", "up", "upon", "with", "within", "without",
-  ]);
-
-  // Only these join like parts into a compound (compromise tags "to" as a
-  // conjunction, so we do NOT trust its tag for this).
-  const COORDINATORS = new Set(["and", "or", "nor"]);
-
-  // Verbs that link a subject to a complement rather than take an object.
-  const LINKING_VERBS = new Set([
-    "am", "is", "are", "was", "were", "be", "been", "being", "become",
-    "becomes", "became", "seem", "seems", "seemed", "appear", "appears",
-    "appeared", "remain", "remains", "remained", "stay", "stays", "stayed",
-    "feel", "feels", "felt", "look", "looks", "looked", "smell", "smells",
-    "smelled", "taste", "tastes", "tasted", "sound", "sounds", "sounded",
-    "grow", "grows", "grew", "turn", "turns", "turned",
-  ]);
-
-  // Helping verbs that precede a main verb; used to pick the real main verb.
-  const AUXILIARIES = new Set([
-    "am", "is", "are", "was", "were", "be", "been", "being", "do", "does",
-    "did", "have", "has", "had", "will", "would", "shall", "should", "can",
-    "could", "may", "might", "must",
-  ]);
-
-  // Intransitive (mostly motion) verbs: a following infinitive is adverbial
-  // (purpose), e.g. "came to help", not a direct object.
-  const ADVERBIAL_INF_VERBS = new Set([
-    "come", "comes", "came", "go", "goes", "went", "gone", "arrive", "arrives",
-    "arrived", "run", "runs", "ran", "wait", "waits", "waited", "stop", "stops",
-    "stopped", "pause", "paused", "hurry", "hurried", "travel", "traveled",
-    "move", "moves", "moved", "return", "returns", "returned", "leave", "left",
-  ]);
-
-  // Common "-ing" words that are ordinary nouns, not participles/gerunds, so
-  // they are not mistaken for verb forms (e.g. "tomorrow morning").
-  const NON_PARTICIPLE_ING = new Set([
-    "morning", "evening", "spring", "ceiling", "king", "ring", "thing",
-    "string", "wing", "sibling", "offspring", "meaning", "building", "being",
-    "during", "something", "nothing", "everything", "anything", "opening",
-    "warning", "meeting", "wedding", "painting",
-  ]);
-
-  // Nouns of time that act as adverbs modifying the verb ("left yesterday").
-  const TIME_ADVERBS = new Set([
-    "today", "tomorrow", "yesterday", "tonight", "tonite",
-  ]);
-
-  // Words that introduce clauses. Compromise mis-tags these (e.g. "who" as a
-  // preposition, "that" as a determiner), so we rely on these lists instead.
-  const SUBORDINATORS = new Set([
-    "because", "although", "though", "unless", "whereas", "while", "when",
-    "whenever", "wherever", "if", "before", "after", "until", "since", "as",
-    "once",
-  ]);
-  const RELATIVE_PRONOUNS = new Set(["who", "whom", "whose", "which", "that"]);
-  const NOUN_CLAUSE_INTRO = new Set([
-    "that", "whether", "what", "why", "how", "who", "whom", "whatever",
-    "whoever", "where",
-  ]);
-  // Relative / interrogative pronouns that always act as a noun in their clause.
-  const PRONOUN_WORDS = new Set(["who", "whom", "whoever", "whomever"]);
-
   // ===========================================================================
-  // Stage 1 — Tagger: the only code that touches compromise.
-  // ===========================================================================
-
-  /// Returns compromise (browser global or Node require). Throws if missing.
-  function getNlp() {
-    if (typeof root.nlp === "function") return root.nlp;
-    if (typeof require === "function") return require("./compromise.min.js");
-    throw new Error("compromise (nlp) is not loaded");
-  }
-
-  /// Tags a sentence into flat tokens `{ text, normal, tags }`.
-  ///
-  /// - Parameter sentence: raw user text.
-  /// - Returns: `{ tokens, extraSentences }` where `extraSentences` is the count
-  ///   of sentences past the first (only the first is diagrammed).
-  function tag(sentence) {
-    const nlp = getNlp();
-    const doc = nlp(String(sentence || ""));
-    const sentences = doc.json({ terms: { tags: true, normal: true } });
-    if (!sentences.length) return { tokens: [], extraSentences: 0 };
-
-    const terms = sentences[0].terms || [];
-    const tokens = terms
-      .map((t) => ({
-        text: t.text,
-        normal: (t.normal || t.text || "").toLowerCase(),
-        tags: Array.isArray(t.tags) ? t.tags : Object.keys(t.tags || {}),
-      }))
-      .filter((t) => t.text && /[a-z0-9]/i.test(t.text));
-
-    return { tokens, extraSentences: Math.max(0, sentences.length - 1) };
-  }
-
-  // ===========================================================================
-  // Stage 2 — Analyzer: build the grammar model (IR). This is the correctness-
-  // critical layer and the main target of the test suite.
-  // ===========================================================================
-
-  /// Resolves a token to a single grammatical role, preferring our word lists
-  /// over compromise where its tag is known to be weak (prepositions, "to").
-  function roleOf(tok) {
-    const w = tok.normal;
-    const tags = tok.tags;
-    const has = (t) => tags.indexOf(t) !== -1;
-
-    if (COORDINATORS.has(w)) return "CONJ";
-    if (PRONOUN_WORDS.has(w)) return "NOUN"; // who/whom act as nouns, not preps
-    if (TIME_ADVERBS.has(w)) return "ADV";
-    if (PREPOSITIONS.has(w)) return "PREP";
-    if (has("Preposition")) return "PREP";
-    if (has("Verb") || has("Copula")) return "VERB";
-    if (has("Determiner") || has("Article")) return "DET";
-    if (has("Adverb")) return "ADV";
-    if (has("Adjective")) return "ADJ";
-    if (has("Noun") || has("Pronoun") || has("ProperNoun")) return "NOUN";
-    return "UNKNOWN";
-  }
-
-  /// A noun phrase: a head noun plus its single-word modifiers, attached
-  /// prepositional phrases, and (for compounds) sibling conjuncts.
-  function makeNounPhrase(head) {
-    return { head, modifiers: [], preps: [], conjuncts: [], conj: null };
-  }
-
-  /// A verbal (infinitive / gerund / participle): a verb form acting as another
-  /// part of speech, with its own optional object, adverbs, and prep phrases.
-  function makeVerbal(kind, head, marker) {
-    return {
-      verbalKind: kind, marker: marker || null, head,
-      object: null, adverbs: [], preps: [],
-    };
-  }
-
-  /// Reclassifies "to + verb" as an infinitive so the main SVO parser skips it;
-  /// the spans are assembled into verbals afterward. Returns the found spans.
-  /// Note: relies on compromise tagging the second word a Verb — when it mis-tags
-  /// it (e.g. "to win"), the infinitive is not recognized.
-  function markInfinitives(tokens, roles, start, end) {
-    const infs = [];
-    for (let i = start; i < end - 1; i++) {
-      if (roles[i] === "PREP" && tokens[i].normal === "to" && roles[i + 1] === "VERB") {
-        roles[i] = "INF_TO";
-        roles[i + 1] = "INF_VERB";
-        infs.push({ to: i, verb: i + 1 });
-      }
-    }
-    return infs;
-  }
-
-  /// Reclassifies an "-ing"/"-ed" word sitting before a real noun as a modifier
-  /// (a participle acting as an adjective). This fixes compromise mis-tagging
-  /// such words as nouns (e.g. "running" in "the running dog"), which would
-  /// otherwise steal the head-noun slot.
-  function markParticiples(tokens, roles, start, end) {
-    for (let i = start; i < end; i++) {
-      if (roles[i] !== "NOUN") continue;
-      const w = tokens[i].normal;
-      if (!/(?:ing|ed)$/.test(w) || NON_PARTICIPLE_ING.has(w)) continue;
-      let j = i + 1;
-      while (j < end && (roles[j] === "DET" || roles[j] === "ADJ")) j++;
-      if (j < end && roles[j] === "NOUN") roles[i] = "ADJ";
-    }
-  }
-
-  /// Parses a noun phrase inside tokens[start..end) scanning left-to-right,
-  /// marking the tokens it uses in `used`. Handles a single "X and Y" compound.
-  /// Stops at a preposition, a verb, or a second bare noun (which begins a new
-  /// phrase, e.g. the direct object after an indirect object).
-  ///
-  /// - Returns: the NounPhrase, or null if no noun head is present.
-  function parseNounPhrase(tokens, roles, start, end, used) {
-    const pending = []; // {idx, word} determiners/adjectives awaiting a head
-    let phrase = null;
-
-    for (let i = start; i < end; i++) {
-      if (used[i]) continue;
-      const role = roles[i];
-      const word = tokens[i].text;
-
-      // A noun phrase ends at a preposition or verb: nouns after those belong to
-      // a prepositional phrase or the predicate, not to this phrase.
-      if (role === "PREP" || role === "VERB") break;
-
-      if (role === "DET" || role === "ADJ") {
-        pending.push({ idx: i, word }); // not consumed until a head claims it
-      } else if (role === "NOUN") {
-        if (!phrase) {
-          phrase = makeNounPhrase(word);
-          phrase.modifiers = pending.map((p) => p.word);
-          pending.forEach((p) => (used[p.idx] = true));
-          pending.length = 0;
-          used[i] = true;
-        } else {
-          // A second bare noun (no coordinator) starts a new phrase; stop and
-          // leave it — and any determiners gathered for it — for the next parse.
-          break;
-        }
-      } else if (role === "CONJ" && phrase) {
-        // Look ahead for another noun to form a compound subject/object.
-        const nextNoun = findNext(tokens, roles, i + 1, end, used, "NOUN");
-        if (nextNoun !== -1) {
-          const conjMods = [];
-          for (let j = i + 1; j < nextNoun; j++) {
-            if (!used[j] && (roles[j] === "DET" || roles[j] === "ADJ")) {
-              conjMods.push(tokens[j].text);
-              used[j] = true;
-            }
-          }
-          const sibling = makeNounPhrase(tokens[nextNoun].text);
-          sibling.modifiers = conjMods;
-          used[nextNoun] = true;
-          used[i] = true;
-          if (!phrase.conjuncts.length) phrase.conjuncts.push(clonePhrase(phrase));
-          phrase.conjuncts.push(sibling);
-          phrase.conj = tokens[i].normal;
-        } else {
-          break; // coordinator with no following noun ends this phrase
-        }
-      }
-    }
-    return phrase;
-  }
-
-  function clonePhrase(np) {
-    return {
-      head: np.head,
-      modifiers: np.modifiers.slice(),
-      preps: np.preps.slice(),
-      conjuncts: [],
-      conj: null,
-    };
-  }
-
-  /// Index of the next token in [from,end) with the given role and not yet used.
-  function findNext(tokens, roles, from, end, used, role) {
-    for (let i = from; i < end; i++) {
-      if (!used[i] && roles[i] === role) return i;
-    }
-    return -1;
-  }
-
-  /// Finds a verb that compromise mis-tagged as a noun. Present-tense verbs that
-  /// end in "-s" (barks, runs, sleeps) are often tagged Noun|Plural, so a common
-  /// sentence ends up with no verb at all. Heuristic: the first content token
-  /// after the (possibly compound) subject noun phrase is the verb.
-  ///
-  /// - Returns: the token index to treat as the verb, or -1 if none fits.
-  function findFallbackVerb(roles, start, end) {
-    let i = start;
-    while (i < end && (roles[i] === "DET" || roles[i] === "ADJ")) i++;
-    if (i >= end || roles[i] !== "NOUN") return -1;
-    i++; // past the subject head noun
-    while (i < end && roles[i] === "CONJ") {
-      let j = i + 1;
-      while (j < end && (roles[j] === "DET" || roles[j] === "ADJ")) j++;
-      if (j < end && roles[j] === "NOUN") i = j + 1;
-      else break;
-    }
-    if (i < end && (roles[i] === "NOUN" || roles[i] === "UNKNOWN")) return i;
-    return -1;
-  }
-
-  /// Builds prepositional phrases from any unused PREP tokens, each consuming the
-  /// noun phrase that follows it. Returns an array of `{ preposition, object }`.
-  function parsePrepPhrases(tokens, roles, start, end, used) {
-    const preps = [];
-    for (let i = start; i < end; i++) {
-      if (used[i] || roles[i] !== "PREP") continue;
-      const object = parseNounPhrase(tokens, roles, i + 1, end, used);
-      if (object) {
-        used[i] = true;
-        preps.push({ preposition: tokens[i].text, object });
-      }
-    }
-    return preps;
-  }
-
-  /// Parses one clause within tokens[start..end), marking tokens it uses. This
-  /// is the reusable core: the top-level sentence and every sub-clause run
-  /// through it. Returns a clause object, or null if the span has no main verb.
-  function analyzeClause(tokens, roles, start, end, used) {
-    const infinitives = markInfinitives(tokens, roles, start, end);
-    markParticiples(tokens, roles, start, end);
-
-    // Gerund subject: a leading "-ing" verb with a real verb later heads the
-    // subject (e.g. "Reading books is fun"). Consume it and its object now so
-    // the main-verb and subject parses below skip it.
-    let gerundSubject = null;
-    {
-      const first = findNext(tokens, roles, start, end, used, "VERB");
-      if (first !== -1 && /ing$/.test(tokens[first].normal)) {
-        const later = findNext(tokens, roles, first + 1, end, used, "VERB");
-        let onlyModsBefore = true;
-        for (let i = start; i < first; i++) {
-          if (roles[i] !== "DET" && roles[i] !== "ADJ") onlyModsBefore = false;
-        }
-        if (later !== -1 && onlyModsBefore) {
-          for (let i = start; i <= first; i++) used[i] = true;
-          gerundSubject = makeVerbal("gerund", tokens[first].text, null);
-          const obj = parseNounPhrase(tokens, roles, first + 1, later, used);
-          if (obj) gerundSubject.object = obj;
-        }
-      }
-    }
-
-    // --- Main verb: first VERB. The auxiliary starts the verb group and the
-    //     group loop below absorbs the main verb ("is running", "has eaten").
-    let verbStart = findNext(tokens, roles, start, end, used, "VERB");
-    if (verbStart === -1) {
-      const fb = findFallbackVerb(roles, start, end);
-      if (fb !== -1) {
-        roles[fb] = "VERB";
-        verbStart = fb;
-      }
-    }
-    if (verbStart === -1) return null;
-
-    // The verb group is the run of adjacent verbs around verbStart. An "-ing"
-    // verb is only part of the group after an auxiliary ("is running"); after a
-    // full verb it is a gerund/participle ("enjoys reading"), so stop there.
-    let verbEnd = verbStart;
-    const verbWords = [tokens[verbStart].text];
-    used[verbStart] = true;
-    while (verbEnd + 1 < end && roles[verbEnd + 1] === "VERB") {
-      const nextIng = /ing$/.test(tokens[verbEnd + 1].normal);
-      const curAux = AUXILIARIES.has(tokens[verbEnd].normal);
-      if (nextIng && !curAux) break;
-      verbEnd++;
-      verbWords.push(tokens[verbEnd].text);
-      used[verbEnd] = true;
-    }
-    const mainVerbNormal = tokens[verbEnd].normal;
-
-    // --- Subject: the noun phrase before the verb group.
-    let subject =
-      parseNounPhrase(tokens, roles, start, verbStart, used) || makeNounPhrase("(subject)");
-
-    // --- Verb phrase, with adverbs, a possible compound verb, and later an
-    //     indirect object / prepositional phrases.
-    const verb = {
-      head: verbWords.join(" "),
-      adverbs: [],
-      preps: [],
-      conjuncts: [],
-      conj: null,
-      indirectObject: null,
-    };
-    for (let i = verbStart; i < end; i++) {
-      if (!used[i] && roles[i] === "ADV") {
-        verb.adverbs.push(tokens[i].text);
-        used[i] = true;
-      }
-    }
-    const conjAfterVerb = findNext(tokens, roles, verbEnd + 1, end, used, "CONJ");
-    if (conjAfterVerb !== -1) {
-      const secondVerb = findNext(tokens, roles, conjAfterVerb + 1, end, used, "VERB");
-      if (secondVerb !== -1 && secondVerb - conjAfterVerb <= 2) {
-        used[conjAfterVerb] = true;
-        used[secondVerb] = true;
-        verb.conjuncts = [{ head: verb.head }, { head: tokens[secondVerb].text }];
-        verb.conj = tokens[conjAfterVerb].normal;
-      }
-    }
-
-    // --- Infinitive verbals: consume "to + verb (+ object)" now, so the main
-    //     complement parse below does not steal an infinitive's object. Their
-    //     grammatical role (subject / object / adverbial) is assigned later.
-    const infVerbals = [];
-    for (const inf of infinitives) {
-      used[inf.to] = true;
-      used[inf.verb] = true;
-      const v = makeVerbal("infinitive", tokens[inf.verb].text, tokens[inf.to].text);
-      const obj = parseNounPhrase(tokens, roles, inf.verb + 1, end, used);
-      if (obj) v.object = obj;
-      infVerbals.push({ v, before: inf.to < verbStart });
-    }
-
-    // Gerund object: an "-ing" verb after the main verb acts as a noun object
-    // (e.g. "enjoys reading books"). Consume it before the complement parse.
-    let gerundObject = null;
-    for (let i = verbEnd + 1; i < end; i++) {
-      if (!used[i] && roles[i] === "VERB" && /ing$/.test(tokens[i].normal)) {
-        used[i] = true;
-        gerundObject = makeVerbal("gerund", tokens[i].text, null);
-        const obj = parseNounPhrase(tokens, roles, i + 1, end, used);
-        if (obj) gerundObject.object = obj;
-        break;
-      }
-    }
-
-    // --- Complement: subject complement (linking verb), or object(s).
-    const linking = LINKING_VERBS.has(mainVerbNormal);
-    let complement = null;
-    if (linking) {
-      const adj = findNext(tokens, roles, verbEnd + 1, end, used, "ADJ");
-      const noun = findNext(tokens, roles, verbEnd + 1, end, used, "NOUN");
-      if (adj !== -1 && (noun === -1 || adj < noun)) {
-        used[adj] = true;
-        complement = { kind: "subjectComplement", word: tokens[adj].text };
-      } else if (noun !== -1) {
-        const np = parseNounPhrase(tokens, roles, verbEnd + 1, end, used);
-        complement = { kind: "subjectComplement", np };
-      }
-    } else {
-      const np1 = parseNounPhrase(tokens, roles, verbEnd + 1, end, used);
-      if (np1) {
-        // Indirect object: a second bare noun phrase (no preposition between)
-        // means the first is the indirect object and the second the direct one.
-        const np2 = parseNounPhrase(tokens, roles, verbEnd + 1, end, used);
-        if (np2) {
-          verb.indirectObject = np1;
-          complement = { kind: "object", np: np2 };
-        } else {
-          complement = { kind: "object", np: np1 };
-        }
-      }
-    }
-
-    // --- Prepositional phrases: attach to the object if one exists, else verb.
-    const preps = parsePrepPhrases(tokens, roles, verbEnd + 1, end, used);
-    if (preps.length) {
-      if (complement && complement.np) complement.np.preps.push(...preps);
-      else verb.preps.push(...preps);
-    }
-    // A prep phrase can also modify the subject ("the man in the hat left").
-    const subjPreps = parsePrepPhrases(tokens, roles, start, verbStart, used);
-    if (subjPreps.length) subject.preps.push(...subjPreps);
-
-    // --- Attach infinitives: subject slot (if empty), else the object slot (if
-    //     empty), else adverbial under the verb.
-    // --- Attach verbals: gerund/infinitive subject (if the slot is empty),
-    //     then object (if empty), else adverbial under the verb.
-    verb.verbals = [];
-    if (gerundSubject && subject.head === "(subject)") subject = gerundSubject;
-    if (gerundObject && !complement) complement = { kind: "object", verbal: gerundObject };
-    for (const iv of infVerbals) {
-      if (iv.before && subject.head === "(subject)") subject = iv.v;
-      else if (!complement && !ADVERBIAL_INF_VERBS.has(mainVerbNormal)) {
-        complement = { kind: "object", verbal: iv.v };
-      } else verb.verbals.push(iv.v);
-    }
-
-    return { subject, verb, complement };
-  }
-
-  /// Turns tagged tokens into a Clause. Assumes a single declarative sentence.
-  ///
-  /// - Returns: `{ clause }` on success, or `{ error }` when no main verb exists.
-  function analyze(tokens) {
-    if (!tokens.length) return { error: "empty" };
-    const roles = tokens.map(roleOf);
-    const used = tokens.map(() => false);
-
-    const clause = analyzeWithClauses(tokens, roles, 0, tokens.length, used, 0);
-    if (!clause) return { error: "no-verb" };
-
-    // Anything left over is reported, not silently dropped.
-    const unplaced = [];
-    for (let i = 0; i < tokens.length; i++) {
-      if (!used[i]) unplaced.push(tokens[i].text);
-    }
-    clause.unplaced = unplaced;
-
-    return { clause };
-  }
-
-  /// True if the nearest earlier token in [start,i) is a noun.
-  function beforeIsRole(tokens, roles, start, i, role) {
-    for (let j = i - 1; j >= start; j--) {
-      if (roles[j] === "DET" || roles[j] === "ADJ") continue;
-      return roles[j] === role;
-    }
-    return false;
-  }
-
-  /// Index of the nearest noun before i (the antecedent of a relative clause).
-  function nounBefore(roles, start, i) {
-    for (let j = i - 1; j >= start; j--) if (roles[j] === "NOUN") return j;
-    return -1;
-  }
-
-  /// Finds the first (outermost) subordinate clause in [start,end): a relative
-  /// clause after a noun, a noun clause after a verb, or an adverb clause after
-  /// a subordinator. Returns `{ type, connector, s, e, antecedent }` or null.
-  function detectSubClause(tokens, roles, start, end, used) {
-    for (let i = start; i < end; i++) {
-      if (used[i]) continue;
-      const w = tokens[i].normal;
-      const hasVerbAfter = findNext(tokens, roles, i + 1, end, used, "VERB") !== -1;
-
-      if (RELATIVE_PRONOUNS.has(w) && beforeIsRole(tokens, roles, start, i, "NOUN") &&
-          hasVerbAfter) {
-        const relVerb = findNext(tokens, roles, i + 1, end, used, "VERB");
-        const after = findNext(tokens, roles, relVerb + 1, end, used, "VERB");
-        return {
-          type: "relative", connector: i, s: i,
-          e: after !== -1 ? after : end, antecedent: nounBefore(roles, start, i),
-        };
-      }
-      if (NOUN_CLAUSE_INTRO.has(w) && beforeIsRole(tokens, roles, start, i, "VERB") &&
-          hasVerbAfter) {
-        return { type: "noun", connector: i, s: i, e: end };
-      }
-      if (SUBORDINATORS.has(w) && i > start && hasVerbAfter) {
-        return { type: "adverb", connector: i, s: i, e: end };
-      }
-    }
-    return null;
-  }
-
-  /// Parses a span, peeling off one subordinate clause at a time and recursing.
-  /// Attaches each sub-clause to the main clause it modifies.
-  function analyzeWithClauses(tokens, roles, start, end, used, depth) {
-    const sub = depth < 4 ? detectSubClause(tokens, roles, start, end, used) : null;
-    if (!sub) return analyzeClause(tokens, roles, start, end, used);
-
-    // Hide the sub-clause span from the main parse, then parse the main clause
-    // (which may itself contain further sub-clauses).
-    for (let i = sub.s; i < sub.e; i++) used[i] = true;
-    const main = analyzeWithClauses(tokens, roles, start, end, used, depth + 1);
-    if (!main) return null;
-
-    // Parse the sub-clause on its own. The relative pronoun stays (it is the
-    // clause's subject/object); a subordinator or "that" is only a connector.
-    const subStart = sub.type === "relative" ? sub.s : sub.s + 1;
-    if (sub.type === "relative") roles[sub.connector] = "NOUN";
-    const subUsed = tokens.map(() => true);
-    for (let i = subStart; i < sub.e; i++) subUsed[i] = false;
-    const subClause = analyzeWithClauses(tokens, roles, subStart, sub.e, subUsed, depth + 1);
-
-    // Reflect what the sub-clause actually placed back into the shared `used`,
-    // so leftover words are still reported. The connector itself is shown.
-    for (let i = subStart; i < sub.e; i++) used[i] = subUsed[i];
-    used[sub.connector] = true;
-
-    const node = { relation: sub.type, connector: tokens[sub.connector].text, clause: subClause };
-    if (sub.type === "adverb") {
-      (main.adverbClauses = main.adverbClauses || []).push(node);
-    } else if (sub.type === "relative") {
-      node.antecedent = sub.antecedent;
-      (main.relativeClauses = main.relativeClauses || []).push(node);
-    } else {
-      // Noun clause: fill the object slot if empty, else the subject slot.
-      if (!main.complement) main.complement = { kind: "nounClause", clause: subClause, connector: node.connector };
-      else if (main.subject.head === "(subject)") main.subject = { nounClause: subClause, connector: node.connector };
-      else (main.adverbClauses = main.adverbClauses || []).push(node);
-    }
-    return main;
-  }
-
-  // ===========================================================================
-  // Stage 3 — Reed-Kellogg layout: turn the IR into positioned primitives (pure
+  // Reed-Kellogg layout: turn the Clause IR into positioned primitives (pure
   // geometry) drawn in the classic style — a horizontal baseline, dividers that
   // cross/sit-on/lean-off it, slanted modifiers, and prepositional phrases
   // hanging on stems. Primitives: { kind:"line", x1,y1,x2,y2, dashed } and
   // { kind:"text", x,y, text, size, anchor, angle, pos } (`pos` drives color).
-  //
-  // Every grammatical unit (a noun phrase, a verb, a verbal, a compound) is
-  // built bottom-up into a `{ width, draw(cv, centerX, baseY) }` block: its
-  // width is computed from its own dependents before anything is drawn, so a
-  // parent can center its children without them ever overlapping — this
-  // measure-then-place approach is the fix for the earlier hand-rolled version,
-  // where dependents were placed at fixed offsets and could collide or spread
-  // out unnecessarily.
   // ===========================================================================
 
   const BASE_Y = 0; // local baseline y; the canvas bounds grow to fit whatever is drawn
@@ -917,7 +346,21 @@
   /// or, for a compound verb, a stacked-branch unit.
   function buildVerbUnit(measure, verb, subs) {
     if (verb.conjuncts && verb.conjuncts.length) {
-      const conjNPs = verb.conjuncts.map((c) => ({ head: c.head, modifiers: [], preps: [] }));
+      let conjuncts = verb.conjuncts;
+      if (conjuncts[0] && conjuncts[0].head !== verb.head) {
+        conjuncts = [{ head: verb.head }, ...conjuncts];
+      }
+      const conjNPs = conjuncts.map((c, i) => {
+        const modifiers = [
+          ...(c.adverbs || c.modifiers || []),
+          ...(i === conjuncts.length - 1 ? (verb.adverbs || []) : []),
+        ];
+        const preps = [
+          ...(c.preps || []),
+          ...(i === conjuncts.length - 1 ? (verb.preps || []) : []),
+        ];
+        return { head: c.head, modifiers, preps };
+      });
       return buildCompoundUnit(measure, conjNPs, verb.conj, "left", subs, "verb");
     }
     const label = verb.head || "(verb)";
@@ -1245,8 +688,12 @@
       for (const p of cl.verb.preps || []) addPrep(p, v);
       for (const a of cl.verb.adverbs || []) edge(v, node(a, "adverb"), "");
       for (const vb of cl.verb.verbals || []) addVerbal(vb, v, "");
-      for (let k = 1; k < (cl.verb.conjuncts || []).length; k++) {
-        edge(v, node(cl.verb.conjuncts[k].head, "verb"), cl.verb.conj || "and");
+      let verbConj = cl.verb.conjuncts || [];
+      if (verbConj.length > 0 && verbConj[0].head !== cl.verb.head) {
+        verbConj = [{ head: cl.verb.head }, ...verbConj];
+      }
+      for (let k = 1; k < verbConj.length; k++) {
+        edge(v, node(verbConj[k].head, "verb"), cl.verb.conj || "and");
       }
       for (const ac of cl.adverbClauses || []) {
         const subId = node(ac.connector || "because", "conjunction");
@@ -1404,9 +851,7 @@
 
   /// Full pipeline for one sentence. `style` is `"rk"` (classic Reed-Kellogg,
   /// the default) or `"tree"` (color-coded dagre grammar tree). Returns
-  /// `{ clause, laidOut, notes, source }` or `{ error }`. A Claude-authored
-  /// parse (bundled from parses/) is preferred when present; otherwise the
-  /// offline heuristic runs.
+  /// `{ clause, laidOut, notes, source }` or `{ error }`.
   function diagram(sentence, style) {
     const layoutFn = style === "tree" ? graphLayout : rkLayout;
     const bundled = diagramMap()[normalizeSentence(sentence)];
@@ -1415,33 +860,9 @@
       if (bundled.unplaced && bundled.unplaced.length) {
         notes.push("Words not placed: " + bundled.unplaced.join(", ") + ".");
       }
-      return { clause: bundled, laidOut: layoutFn(bundled), notes, source: "claude" };
+      return { clause: bundled, laidOut: layoutFn(bundled), notes, source: "ai" };
     }
-
-    const tagged = tag(sentence);
-    if (!tagged.tokens.length) return { error: "empty" };
-    const result = analyze(tagged.tokens);
-    if (result.error) return { error: result.error };
-
-    const notes = [];
-    if (tagged.extraSentences > 0) {
-      notes.push(
-        `Only the first sentence was diagrammed (${tagged.extraSentences} more ignored).`);
-    }
-    if (result.clause.unplaced.length) {
-      // Many unplaced words usually means the sentence leans on constructs the
-      // heuristic does not handle, so say that rather than just listing them.
-      if (result.clause.unplaced.length >= 3) {
-        notes.push(
-          "The offline parser couldn't place several words (it struggles with "
-          + "questions, clauses, and unusual phrasing). Parse it with the "
-          + "reed-kellogg-parse skill for an accurate diagram. Unplaced:");
-      } else {
-        notes.push("Words not placed:");
-      }
-      notes.push(result.clause.unplaced.join(", ") + ".");
-    }
-    return { clause: result.clause, laidOut: layoutFn(result.clause), notes, source: "heuristic" };
+    return { error: "not-cached" };
   }
 
   // ===========================================================================
@@ -1449,7 +870,7 @@
   // ===========================================================================
 
   const api = {
-    tag, analyze, rkLayout, graphLayout, render, renderRK, diagram, roleOf, makeMeasurer,
+    rkLayout, graphLayout, render, renderRK, diagram, makeMeasurer,
     invalidateDiagramCache,
   };
   root.ReedKellogg = api;
@@ -1462,8 +883,6 @@
   if (typeof document !== "undefined") {
     const ERRORS = {
       empty: "Type a sentence first.",
-      "no-verb": "Couldn't find a main verb. Try a simple declarative sentence, "
-        + "like “The dog chased the cat.”",
     };
 
     let currentStyle = "rk";
@@ -1477,20 +896,21 @@
 
       const result = diagram(sentence, currentStyle);
       if (result.error) {
+        if (result.error === "not-cached") {
+          requestAccurateParse(sentence);
+          return;
+        }
         notesEl.className = "notes error";
         notesEl.textContent = ERRORS[result.error] || "Could not diagram that sentence.";
         return;
       }
       out.appendChild(currentStyle === "tree" ? render(result.laidOut) : renderRK(result.laidOut));
       const parts = [];
-      if (result.source === "claude") parts.push("✓ Accurate parse.");
-      if (result.notes.length) parts.push(result.notes.join(" "));
+      if (result.notes && result.notes.length) parts.push(result.notes.join(" "));
       notesEl.textContent = parts.join(" ");
     }
 
-    /// Loads parses/<slug>.js into the page if it isn't already loaded (each
-    /// parse file self-registers into RK_DIAGRAMS on execution, so loading it
-    /// twice would duplicate entries — track what's been loaded this session).
+    /// Loads parses/<slug>.js into the page if it isn't already loaded.
     const loadedParseSlugs = new Set();
     function loadParseScript(slug) {
       if (loadedParseSlugs.has(slug)) return Promise.resolve();
@@ -1504,16 +924,9 @@
       });
     }
 
-    function selectedParser() {
-      const checked = document.querySelector('input[name="parser"]:checked');
-      return checked ? checked.value : "heuristic";
-    }
-
     /// Asks the running server (server.js) for a live LLM parse of the
     /// current sentence via POST /api/parse, loads the resulting parse file
-    /// into the page, and re-renders — no page reload needed. The server
-    /// caches the result to parses/<slug>.js so later visits pick it up via
-    /// the normal parses/_list.js loader.
+    /// into the page, and re-renders.
     async function requestAccurateParse(sentence) {
       const button = document.getElementById("processButton");
       const notesEl = document.getElementById("notes");
@@ -1521,7 +934,7 @@
       const previousLabel = button.textContent;
       button.textContent = "Parsing…";
       notesEl.className = "notes";
-      notesEl.textContent = "Asking the LLM for an accurate parse…";
+      notesEl.textContent = "Asking Gemini for an accurate parse…";
       try {
         const response = await fetch("/api/parse", {
           method: "POST",
@@ -1537,15 +950,14 @@
         renderCurrent(sentence);
       } catch (e) {
         notesEl.className = "notes error";
-        notesEl.textContent = "Accurate parse failed: " + (e && e.message || e);
+        notesEl.textContent = "AI parse failed: " + (e && e.message || e);
       } finally {
         button.disabled = false;
         button.textContent = previousLabel;
       }
     }
 
-    /// Runs the sentence through whichever parser the radio group selects:
-    /// the instant offline heuristic, or a live LLM parse via the server.
+    /// Runs the sentence through the AI parser endpoint or uses a cached parse.
     function processSentence(sentence) {
       const notesEl = document.getElementById("notes");
       if (!sentence.trim()) {
@@ -1553,10 +965,11 @@
         notesEl.textContent = ERRORS.empty;
         return;
       }
-      if (selectedParser() === "ai") {
-        requestAccurateParse(sentence);
-      } else {
+      const bundled = diagramMap()[normalizeSentence(sentence)];
+      if (bundled) {
         renderCurrent(sentence);
+      } else {
+        requestAccurateParse(sentence);
       }
     }
 
@@ -1629,143 +1042,135 @@
 
   const TEST_CASES = [
     {
-      name: "simple transitive: The dog chased the cat.",
-      check(c) {
-        return c.subject.head === "dog" && has(c.subject.modifiers, "the") &&
-          c.verb.head === "chased" && c.complement &&
-          c.complement.kind === "object" && c.complement.np.head === "cat" &&
-          has(c.complement.np.modifiers, "the");
+      name: "transitive clause layout: The dog chased the cat.",
+      raw: true,
+      check() {
+        const cl = {
+          subject: { head: "dog", modifiers: ["The"], preps: [], conjuncts: [], conj: null },
+          verb: { head: "chased", adverbs: [], preps: [], conjuncts: [], conj: null, indirectObject: null, verbals: [] },
+          complement: { kind: "object", np: { head: "cat", modifiers: ["the"], preps: [], conjuncts: [], conj: null } },
+          adverbClauses: [], relativeClauses: [], unplaced: []
+        };
+        const rkOut = api.rkLayout(cl);
+        const words = rkOut.prims.filter(p => p.kind === "text").map(p => p.text);
+        return words.includes("dog") && words.includes("chased") && words.includes("cat");
       },
     },
     {
-      name: "predicate adjective: The sky is blue.",
-      check(c) {
-        return c.subject.head === "sky" && c.verb.head === "is" &&
-          c.complement && c.complement.kind === "subjectComplement" &&
-          c.complement.word === "blue";
+      name: "predicate adjective layout: The sky is blue.",
+      raw: true,
+      check() {
+        const cl = {
+          subject: { head: "sky", modifiers: ["The"], preps: [], conjuncts: [], conj: null },
+          verb: { head: "is", adverbs: [], preps: [], conjuncts: [], conj: null, indirectObject: null, verbals: [] },
+          complement: { kind: "subjectComplement", word: "blue" },
+          adverbClauses: [], relativeClauses: [], unplaced: []
+        };
+        const rkOut = api.rkLayout(cl);
+        const words = rkOut.prims.filter(p => p.kind === "text").map(p => p.text);
+        return words.includes("sky") && words.includes("is") && words.includes("blue");
       },
     },
     {
-      name: "predicate noun: She is a doctor.",
-      check(c) {
-        return c.verb.head === "is" && c.complement &&
-          c.complement.kind === "subjectComplement" && c.complement.np &&
-          c.complement.np.head === "doctor";
+      name: "predicate noun layout: She is a doctor.",
+      raw: true,
+      check() {
+        const cl = {
+          subject: { head: "She", modifiers: [], preps: [], conjuncts: [], conj: null },
+          verb: { head: "is", adverbs: [], preps: [], conjuncts: [], conj: null, indirectObject: null, verbals: [] },
+          complement: { kind: "subjectComplement", np: { head: "doctor", modifiers: ["a"], preps: [], conjuncts: [], conj: null } },
+          adverbClauses: [], relativeClauses: [], unplaced: []
+        };
+        const rkOut = api.rkLayout(cl);
+        const words = rkOut.prims.filter(p => p.kind === "text").map(p => p.text);
+        return words.includes("She") && words.includes("is") && words.includes("doctor");
       },
     },
     {
-      name: "adjectives + prep phrase: The quick brown fox jumps over the lazy dog.",
-      check(c) {
-        return c.subject.head === "fox" && c.subject.modifiers.length === 3 &&
-          c.verb.head === "jumps" && c.verb.preps.length === 1 &&
-          c.verb.preps[0].preposition === "over" &&
-          c.verb.preps[0].object.head === "dog";
+      name: "prepositional phrase layout: The quick brown fox jumps over the lazy dog.",
+      raw: true,
+      check() {
+        const rkOut = api.rkLayout(diagramMap()[normalizeSentence("The quick brown fox jumps over the lazy dog.")]);
+        const words = rkOut.prims.filter(p => p.kind === "text").map(p => p.text);
+        return words.includes("fox") && words.includes("jumps") && words.includes("over") && words.includes("dog");
       },
     },
     {
-      name: "compound subject: Dogs and cats play.",
-      check(c) {
-        return c.subject.conjuncts.length === 2 &&
-          c.subject.conjuncts[0].head === "Dogs" &&
-          c.subject.conjuncts[1].head === "cats" && c.verb.head === "play";
+      name: "compound subject layout: Dogs and cats play.",
+      raw: true,
+      check() {
+        const cl = {
+          subject: { head: "Dogs", modifiers: [], preps: [], conjuncts: [{ head: "Dogs" }, { head: "cats" }], conj: "and" },
+          verb: { head: "play", adverbs: [], preps: [], conjuncts: [], conj: null, indirectObject: null, verbals: [] },
+          complement: null, adverbClauses: [], relativeClauses: [], unplaced: []
+        };
+        const rkOut = api.rkLayout(cl);
+        const words = rkOut.prims.filter(p => p.kind === "text").map(p => p.text);
+        return words.includes("Dogs") && words.includes("cats") && words.includes("play");
       },
     },
     {
-      name: "compound verb: She sings and dances.",
-      check(c) {
-        return c.verb.conjuncts.length === 2 &&
-          c.verb.conjuncts[0].head === "sings" &&
-          c.verb.conjuncts[1].head === "dances";
+      name: "compound verb layout with adverbs: The dog jumped and barked happily.",
+      raw: true,
+      check() {
+        const cl = {
+          subject: { head: "dog", modifiers: ["The"], preps: [], conjuncts: [], conj: null },
+          verb: {
+            head: "jumped", adverbs: ["happily"], preps: [],
+            conjuncts: [{ head: "jumped" }, { head: "barked" }], conj: "and",
+            indirectObject: null, verbals: []
+          },
+          complement: null, adverbClauses: [], relativeClauses: [], unplaced: []
+        };
+        const rkOut = api.rkLayout(cl);
+        const words = rkOut.prims.filter(p => p.kind === "text").map(p => p.text);
+        return words.includes("jumped") && words.includes("barked") && words.includes("happily");
       },
     },
     {
-      name: "mis-tagged intransitive verb: The dog runs.",
-      check(c) {
-        return c.subject.head === "dog" && has(c.subject.modifiers, "the") &&
-          c.verb.head === "runs" && !c.complement;
+      name: "indirect object layout: She gave him a book.",
+      raw: true,
+      check() {
+        const cl = {
+          subject: { head: "She", modifiers: [], preps: [], conjuncts: [], conj: null },
+          verb: { head: "gave", adverbs: [], preps: [], conjuncts: [], conj: null, indirectObject: { head: "him", modifiers: [], preps: [], conjuncts: [], conj: null }, verbals: [] },
+          complement: { kind: "object", np: { head: "book", modifiers: ["a"], preps: [], conjuncts: [], conj: null } },
+          adverbClauses: [], relativeClauses: [], unplaced: []
+        };
+        const rkOut = api.rkLayout(cl);
+        const words = rkOut.prims.filter(p => p.kind === "text").map(p => p.text);
+        return words.includes("gave") && words.includes("him") && words.includes("book");
       },
     },
     {
-      name: "indirect object: She gave him a book.",
-      check(c) {
-        return c.verb.head === "gave" && c.verb.indirectObject &&
-          c.verb.indirectObject.head === "him" &&
-          c.complement && c.complement.kind === "object" &&
-          c.complement.np.head === "book";
+      name: "infinitive object layout: I want to leave.",
+      raw: true,
+      check() {
+        const cl = {
+          subject: { head: "I", modifiers: [], preps: [], conjuncts: [], conj: null },
+          verb: { head: "want", adverbs: [], preps: [], conjuncts: [], conj: null, indirectObject: null, verbals: [] },
+          complement: { kind: "object", verbal: { verbalKind: "infinitive", marker: "to", head: "leave", object: null, adverbs: [], preps: [] } },
+          adverbClauses: [], relativeClauses: [], unplaced: []
+        };
+        const rkOut = api.rkLayout(cl);
+        const words = rkOut.prims.filter(p => p.kind === "text").map(p => p.text);
+        return words.includes("want") && words.some(w => w.includes("leave"));
       },
     },
     {
-      name: "infinitive object: I want to leave.",
-      check(c) {
-        return c.verb.head === "want" && c.complement &&
-          c.complement.verbal && c.complement.verbal.verbalKind === "infinitive" &&
-          c.complement.verbal.head === "leave";
-      },
-    },
-    {
-      name: "infinitive object with object: I like to read books.",
-      check(c) {
-        return c.complement && c.complement.verbal &&
-          c.complement.verbal.head === "read" &&
-          c.complement.verbal.object && c.complement.verbal.object.head === "books";
-      },
-    },
-    {
-      name: "adverbial infinitive: She came to help.",
-      check(c) {
-        return c.verb.head === "came" && c.verb.verbals.length === 1 &&
-          c.verb.verbals[0].head === "help";
-      },
-    },
-    {
-      name: "gerund object: He enjoys reading books.",
-      check(c) {
-        return c.verb.head === "enjoys" && c.complement && c.complement.verbal &&
-          c.complement.verbal.verbalKind === "gerund" &&
-          c.complement.verbal.head === "reading" &&
-          c.complement.verbal.object && c.complement.verbal.object.head === "books";
-      },
-    },
-    {
-      name: "gerund subject: Reading books is fun.",
-      check(c) {
-        return c.subject.verbalKind === "gerund" && c.subject.head === "Reading" &&
-          c.subject.object && c.subject.object.head === "books" &&
-          c.complement && c.complement.word === "fun";
-      },
-    },
-    {
-      name: "participle modifier: The running dog barked.",
-      check(c) {
-        return c.subject.head === "dog" && has(c.subject.modifiers, "running") &&
-          has(c.subject.modifiers, "the") && c.verb.head === "barked";
-      },
-    },
-    {
-      name: "adverb clause: I left because it rained.",
-      check(c) {
-        return c.verb.head === "left" && c.adverbClauses && c.adverbClauses.length === 1 &&
-          c.adverbClauses[0].connector === "because" &&
-          c.adverbClauses[0].clause.subject.head === "it" &&
-          c.adverbClauses[0].clause.verb.head === "rained";
-      },
-    },
-    {
-      name: "relative clause: The man who left is here.",
-      check(c) {
-        return c.subject.head === "man" && c.relativeClauses &&
-          c.relativeClauses.length === 1 &&
-          c.relativeClauses[0].clause.subject.head === "who" &&
-          c.relativeClauses[0].clause.verb.head === "left";
-      },
-    },
-    {
-      name: "noun clause object: I know that she left.",
-      check(c) {
-        return c.verb.head === "know" && c.complement &&
-          c.complement.kind === "nounClause" && c.complement.connector === "that" &&
-          c.complement.clause.subject.head === "she" &&
-          c.complement.clause.verb.head === "left";
+      name: "adverb clause layout: I left because it rained.",
+      raw: true,
+      check() {
+        const cl = {
+          subject: { head: "I", modifiers: [], preps: [], conjuncts: [], conj: null },
+          verb: { head: "left", adverbs: [], preps: [], conjuncts: [], conj: null, indirectObject: null, verbals: [] },
+          complement: null,
+          adverbClauses: [{ connector: "because", clause: { subject: { head: "it", modifiers: [], preps: [], conjuncts: [], conj: null }, verb: { head: "rained", adverbs: [], preps: [], conjuncts: [], conj: null, indirectObject: null, verbals: [] }, complement: null, adverbClauses: [], relativeClauses: [], unplaced: [] } }],
+          relativeClauses: [], unplaced: []
+        };
+        const rkOut = api.rkLayout(cl);
+        const words = rkOut.prims.filter(p => p.kind === "text").map(p => p.text);
+        return words.includes("left") && words.includes("because") && words.includes("rained");
       },
     },
     {
@@ -1780,22 +1185,11 @@
     },
   ];
 
-  function has(arr, word) {
-    return arr.map((w) => w.toLowerCase()).indexOf(word.toLowerCase()) !== -1;
-  }
-
   function runTests() {
     return TEST_CASES.map((tc) => {
       try {
-        if (tc.raw) return { name: tc.name, pass: !!tc.check(), detail: "" };
-        const sentence = tc.name.split(": ")[1];
-        const res = analyze(tag(sentence).tokens);
-        if (res.error) return { name: tc.name, pass: false, detail: "error: " + res.error };
-        const pass = !!tc.check(res.clause);
-        return {
-          name: tc.name, pass,
-          detail: pass ? "" : "got " + JSON.stringify(res.clause),
-        };
+        const pass = !!tc.check();
+        return { name: tc.name, pass, detail: pass ? "" : "failed check" };
       } catch (e) {
         return { name: tc.name, pass: false, detail: String(e && e.message || e) };
       }
